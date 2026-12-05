@@ -106,6 +106,10 @@ class MainActivity : Activity() {
     private var base = "video"
     private var durMs = 0L
     private val items = mutableListOf<Pair<Double, String>>()
+    // Filigrane / pub incrustée : texte identique, position fixe, présent dans presque toutes les images analysées
+    private class Wm(val raw: String, val text: String, val cx: Float, val cy: Float, var n: Int, val from: Int)
+    private val wm = mutableListOf<Wm>()
+    private var wmFrames = 0
     private val memo = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val glossary = LinkedHashMap<String, String>()
     private val phrases = LinkedHashMap<String, String>()
@@ -306,7 +310,7 @@ class MainActivity : Activity() {
                 "EFFACER"
             ) {
                 backupState()
-                items.clear(); memo.clear(); offlineKeys.clear(); srcMap.clear(); retraSet.clear(); done = 0.0; cues = listOf()
+                items.clear(); synchronized(wm) { wm.clear() }; wmFrames = 0; memo.clear(); offlineKeys.clear(); srcMap.clear(); retraSet.clear(); done = 0.0; cues = listOf()
                 asr.clear(); asrDone = 0.0; zhFix.clear()
                 sf().delete()
                 playB.isEnabled = false
@@ -573,6 +577,7 @@ class MainActivity : Activity() {
         o.put("items", JSONArray().also { a -> items.forEach { a.put(JSONArray().put(it.first).put(it.second)) } })
         o.put("memo", JSONObject(memo.toMap())).put("g", JSONObject(glossary.toMap())).put("off", JSONArray(offlineKeys.toList())).put("src", JSONObject(srcMap.toMap())).put("ret", JSONArray(retraSet.toList()))
         o.put("ad", asrDone).put("zf", JSONObject(zhFix.toMap()))
+        o.put("wmf", wmFrames).put("wm", JSONArray().also { a -> synchronized(wm) { wm.forEach { w -> a.put(JSONArray().put(w.raw).put(w.text).put(w.cx.toDouble()).put(w.cy.toDouble()).put(w.n).put(w.from)) } } })
         o.put("asr", JSONArray().also { a -> synchronized(asr) { asr.forEach { sg -> a.put(JSONArray().put(sg.start).put(sg.end).put(sg.text)) } } })
         sf().writeText(o.toString())
         saveGl()
@@ -580,7 +585,7 @@ class MainActivity : Activity() {
 
     private fun loadState() {
         items.clear(); memo.clear(); offlineKeys.clear(); srcMap.clear(); retraSet.clear(); done = 0.0; cues = listOf(); savedStart = 0.0
-        asr.clear(); asrDone = 0.0; zhFix.clear()
+        asr.clear(); asrDone = 0.0; zhFix.clear(); synchronized(wm) { wm.clear() }; wmFrames = 0
         val f = sf(); if (!f.exists()) return
         val o = JSONObject(f.readText())
         done = o.optDouble("done", 0.0); savedTop = o.optInt("tp", 80); savedBot = o.optInt("bt", 98); savedStart = o.optDouble("rs", 0.0)
@@ -591,6 +596,8 @@ class MainActivity : Activity() {
         o.optJSONObject("src")?.let { s2 -> s2.keys().forEach { srcMap[it] = s2.getString(it) } }
         o.optJSONArray("ret")?.let { a -> for (i in 0 until a.length()) retraSet.add(a.getString(i)) }
         asrDone = o.optDouble("ad", 0.0)
+        wmFrames = o.optInt("wmf", 0)
+        o.optJSONArray("wm")?.let { a -> synchronized(wm) { for (i in 0 until a.length()) { val x = a.getJSONArray(i); wm.add(Wm(x.getString(0), x.getString(1), x.getDouble(2).toFloat(), x.getDouble(3).toFloat(), x.getInt(4), x.getInt(5))) } } }
         o.optJSONObject("zf")?.let { z -> z.keys().forEach { zhFix[it] = z.getString(it) } }
         o.optJSONArray("asr")?.let { a -> for (i in 0 until a.length()) { val x = a.getJSONArray(i); asr.add(Seg(x.getDouble(0), x.getDouble(1), x.getString(2))) } }
         if (items.isNotEmpty()) { cues = buildCues(); cues.forEach { it.ar = memo[it.zh] ?: "" } }
@@ -622,16 +629,50 @@ class MainActivity : Activity() {
 
     private fun diff(a: IntArray, b: IntArray): Double { var s = 0; for (i in a.indices) s += abs(a[i] - b[i]); return s / a.size.toDouble() }
 
+    private fun hasZh(x: String) = Regex("[\\u4e00-\\u9fff]").containsMatchIn(x)
+
+    // Enlève des sous-titres le texte du filigrane déjà confirmé (même texte, même place, présent presque à chaque image)
+    private fun stripWm(zh: String): String {
+        var r = zh
+        synchronized(wm) { for (w in wm) if (wmOk(w) && w.raw.isNotEmpty()) r = r.replace(w.raw, " ") }
+        return clean(r)
+    }
+
+    private fun wmOk(w: Wm): Boolean {
+        val seen = wmFrames - w.from
+        return seen >= 60 && w.n >= seen * 0.7
+    }
+
     private fun ocr(rec: TextRecognizer, b: Bitmap): String {
         val r = Tasks.await(rec.process(InputImage.fromBitmap(b, 0)))
-        val s = clean(r.textBlocks.flatMap { it.lines }.joinToString(" ") { it.text })
-        return if (Regex("[\\u4e00-\\u9fff]").containsMatchIn(s)) s else ""
+        wmFrames++
+        val keep = mutableListOf<String>()
+        val hit = HashSet<Wm>()
+        synchronized(wm) {
+            for (ln in r.textBlocks.flatMap { it.lines }) {
+                val raw = clean(ln.text)
+                val nt = norm(raw)
+                if (hasZh(raw) && nt.isNotEmpty()) {
+                    val bb = ln.boundingBox
+                    val cx = if (bb != null) bb.exactCenterX() / b.width else -1f
+                    val cy = if (bb != null) bb.exactCenterY() / b.height else -1f
+                    val found = wm.firstOrNull { w -> !hit.contains(w) && abs(w.cx - cx) < 0.06f && abs(w.cy - cy) < 0.12f && (w.text == nt || sim(w.text, nt) >= 0.8) }
+                    val m = found ?: Wm(raw, nt, cx, cy, 0, wmFrames - 1).also { wm.add(it) }
+                    hit.add(m); m.n++
+                    if (!wmOk(m)) keep.add(raw)
+                }
+            }
+            // on oublie les candidats vus rarement pour ne pas grossir la liste
+            if (wmFrames % 200 == 0) wm.removeAll { w -> !wmOk(w) && wmFrames - w.from > 60 && w.n < (wmFrames - w.from) * 0.3 }
+        }
+        val s = clean(keep.joinToString(" "))
+        return if (hasZh(s)) s else ""
     }
 
     private fun buildCues(src: List<Pair<Double, String>> = items): List<Cue> {
         val out = mutableListOf<Cue>(); val hh = STEP / 2; val dur = if (rEnd > 0) rEnd else durMs / 1000.0
         for (k in src.indices) {
-            val (t, zh) = src[k]; if (zh.isEmpty()) continue
+            val (t, zh0) = src[k]; val zh = stripWm(zh0); if (zh.isEmpty() || !hasZh(zh)) continue
             val s0 = maxOf(0.0, t - hh)
             val e0 = maxOf((if (k + 1 < src.size) src[k + 1].first else minOf(dur, t + 3)) - hh, s0 + 0.5)
             val l = out.lastOrNull()
@@ -678,7 +719,7 @@ class MainActivity : Activity() {
         getSharedPreferences("p", 0).edit().putBoolean("pipe", cbPipe.isChecked).apply()
         getSharedPreferences("p", 0).edit().putBoolean("asr", useAsr).apply()
         if (savedStart != rs) { asr.clear(); asrDone = 0.0 }
-        if (savedTop != ct || savedBot != cb || savedStart != rs) { items.clear(); done = 0.0 }
+        if (savedTop != ct || savedBot != cb || savedStart != rs) { items.clear(); synchronized(wm) { wm.clear() }; wmFrames = 0; done = 0.0 }
         done = maxOf(done, rs)
         asrDone = maxOf(asrDone, rs)
         savedTop = ct; savedBot = cb; savedStart = rs; rEnd = re
@@ -1673,7 +1714,7 @@ class MainActivity : Activity() {
         if (items.isEmpty()) {
             Toast.makeText(this, "Choisis d’abord ta vidéo : l’analyse déjà faite est retrouvée automatiquement.", Toast.LENGTH_LONG).show(); return
         }
-        val snap = items.toList()
+        val snap = items.toList().map { it.first to stripWm(it.second) }
         Toast.makeText(this, "Recherche des mots fréquents…", Toast.LENGTH_SHORT).show()
         Thread {
             val list: List<Pair<String, Int>> = try { detectTerms(snap) } catch (e: Exception) { emptyList() }
