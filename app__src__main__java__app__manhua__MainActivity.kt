@@ -669,18 +669,134 @@ class MainActivity : Activity() {
         return if (hasZh(s)) s else ""
     }
 
-    private fun buildCues(src: List<Pair<Double, String>> = items): List<Cue> {
-        val out = mutableListOf<Cue>(); val hh = STEP / 2; val dur = if (rEnd > 0) rEnd else durMs / 1000.0
-        for (k in src.indices) {
-            val (t, zh0) = src[k]; val zh = stripWm(zh0); if (zh.isEmpty() || !hasZh(zh)) continue
-            val s0 = maxOf(0.0, t - hh)
-            val e0 = maxOf((if (k + 1 < src.size) src[k + 1].first else minOf(dur, t + 3)) - hh, s0 + 0.5)
-            val l = out.lastOrNull()
-            if (l != null && abs(l.end - s0) < 0.01 && sim(norm(l.zh), norm(zh)) > 0.85) {
-                l.end = e0; if (zh.length > l.zh.length) l.zh = zh
-            } else out.add(Cue(s0, e0, zh))
+    // Distance d'édition entre deux textes
+    private fun lev(a: String, b: String): Int {
+        var p = IntArray(b.length + 1) { it }
+        for (i in 1..a.length) {
+            val c = IntArray(b.length + 1); c[0] = i
+            for (j in 1..b.length) c[j] = minOf(c[j - 1] + 1, p[j] + 1, p[j - 1] + if (a[i - 1] == b[j - 1]) 0 else 1)
+            p = c
+        }
+        return p[b.length]
+    }
+
+    private fun like(a: String, b: String): Double {
+        val m = maxOf(a.length, b.length)
+        return if (m == 0) 1.0 else 1.0 - lev(a, b).toDouble() / m
+    }
+
+    // Deux lectures OCR de la même phrase ?
+    private fun sameLine(x: String, y: String): Boolean {
+        val a = norm(x); val b = norm(y)
+        if (a == b) return true
+        val mn = minOf(a.length, b.length); val mx = maxOf(a.length, b.length)
+        if (mn < 3) return false
+        if (mn >= 4 && like(a, b) >= 0.7) return true
+        return mn >= mx * 0.6 && (a.contains(b) || b.contains(a))
+    }
+
+    // Phrase fixe de l'uploader : suite d'au moins 4 caractères présente dans la majorité des lignes d'un même passage
+    private fun findFixed(lines: List<String>): String? {
+        val need = maxOf(8, (lines.size * 0.55).toInt() + 1)
+        if (lines.size < need) return null
+        val count = HashMap<String, Int>()
+        for (l in lines) {
+            val seen = HashSet<String>()
+            for (i in 0..l.length - 4) seen.add(l.substring(i, i + 4))
+            for (g in seen) count[g] = (count[g] ?: 0) + 1
+        }
+        val best = count.entries.maxByOrNull { it.value } ?: return null
+        if (best.value < need) return null
+        var ph = best.key
+        val min = maxOf(need, (best.value * 0.75).toInt())
+        while (ph.length < 40) {
+            val next = HashMap<String, Int>()
+            for (l in lines) {
+                val i = l.indexOf(ph); if (i < 0) continue
+                if (i + ph.length < l.length) { val k = ph + l[i + ph.length]; next[k] = (next[k] ?: 0) + 1 }
+                if (i > 0) { val k = l[i - 1] + ph; next[k] = (next[k] ?: 0) + 1 }
+            }
+            val n = next.entries.maxByOrNull { it.value } ?: break
+            if (n.value < min) break
+            ph = n.key
+        }
+        return ph
+    }
+
+    // Retire la phrase même si l'OCR s'est trompé sur quelques caractères
+    private fun cut(line: String, ph: String): String {
+        val idx = line.indices.filter { norm(line[it].toString()).isNotEmpty() }
+        val t = idx.map { line[it] }.joinToString("")
+        val m = ph.length
+        var bestD = m / 4 + 1; var from = -1; var to = -1
+        for (len in intArrayOf(m, m - 1, m + 1)) {
+            if (len < 3 || len > t.length) continue
+            for (i in 0..t.length - len) {
+                val d = lev(t.substring(i, i + len), ph)
+                if (d < bestD) { bestD = d; from = i; to = i + len - 1 }
+            }
+        }
+        if (from < 0) return line
+        return clean(line.removeRange(idx[from], idx[to] + 1))
+    }
+
+    private fun removeFixed(texts: List<String>): List<String> {
+        val out = texts.toMutableList()
+        val filled = out.indices.filter { out[it].isNotEmpty() }
+        val blocks = filled.chunked(150).toMutableList()
+        if (blocks.size > 1 && blocks.last().size < 60) {
+            val tail = blocks.removeAt(blocks.size - 1)
+            blocks[blocks.size - 1] = blocks.last() + tail
+        }
+        var before = listOf<String>()
+        for (blk in blocks) {
+            val found = mutableListOf<String>()
+            for (ph in before) for (i in blk) out[i] = cut(out[i], ph)
+            for (pass in 0 until 3) {
+                val ph = findFixed(blk.map { norm(out[it]) }.filter { it.isNotEmpty() }.distinct()) ?: break
+                found.add(ph)
+                for (i in blk) out[i] = cut(out[i], ph)
+            }
+            before = (before + found).distinct().takeLast(4)
         }
         return out
+    }
+
+    private fun buildCues(src: List<Pair<Double, String>> = items): List<Cue> {
+        val out = mutableListOf<Cue>(); val hh = STEP / 2; val dur = if (rEnd > 0) rEnd else durMs / 1000.0
+        val texts = removeFixed(src.map { stripWm(it.second) })
+        var votes = HashMap<String, Double>()
+        for (k in src.indices) {
+            val t = src[k].first; val zh = texts[k]; if (zh.isEmpty() || !hasZh(zh)) continue
+            val s0 = maxOf(0.0, t - hh)
+            val e0 = maxOf((if (k + 1 < src.size) src[k + 1].first else minOf(dur, t + 3)) - hh, s0 + 0.3)
+            val l = out.lastOrNull()
+            // même phrase relue (ou ratée un court instant) : une seule ligne, une seule traduction
+            if (l != null && s0 - l.end <= 1.6 && sameLine(l.zh, zh)) {
+                l.end = e0
+                votes[zh] = (votes[zh] ?: 0.0) + (e0 - s0)
+                l.zh = votes.entries.maxByOrNull { it.value * 100 + it.key.length }!!.key
+            } else {
+                out.add(Cue(s0, e0, zh)); votes = hashMapOf(zh to (e0 - s0))
+            }
+        }
+        return out
+    }
+
+    // Cherche à ~0,1 s près l'instant où le sous-titre change (renvoie l'instant + STEP/2, format attendu par buildCues)
+    private fun edge(r: MediaMetadataRetriever, rec: TextRecognizer, ct: Int, cb: Int, from: Double, to: Double, before: String, after: String): Double {
+        var lo = from; var hi = to
+        val a = norm(before); val z = norm(after)
+        for (n in 0 until 3) {
+            val mid = (lo + hi) / 2
+            val f = r.getFrameAtTime((mid * 1_000_000).toLong(), MediaMetadataRetriever.OPTION_CLOSEST) ?: break
+            val b = band(f, ct, cb)
+            val x = norm(stripWm(clean(Tasks.await(rec.process(InputImage.fromBitmap(b, 0))).text)))
+            if (b !== f) b.recycle()
+            f.recycle()
+            if (like(x, z) > like(x, a)) hi = mid else lo = mid
+        }
+        return (lo + hi) / 2 + STEP / 2
     }
 
     // Accepte : 90 (minutes) · 1:30 (h:mm) · 1:30:15 (h:mm:ss) · -2:00 ou -120 (depuis la fin de la vidéo)
@@ -748,7 +864,10 @@ class MainActivity : Activity() {
                             if (p == null || diff(p, s) > 6) {
                                 prev = s
                                 val txt = ocr(rec, b)
-                                if (norm(txt) != norm(last)) { items.add(t to txt); last = txt }
+                                if (norm(txt) != norm(last)) {
+                                    val at = if (items.isNotEmpty() && t - STEP >= rs) edge(r, rec, ct, cb, t - STEP, t, last, txt) else t
+                                    items.add(at to txt); last = txt
+                                }
                             }
                             if (b !== f) b.recycle()
                             f.recycle()
