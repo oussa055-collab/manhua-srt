@@ -105,7 +105,7 @@ class MainActivity : Activity() {
     private var uri: Uri? = null
     private var base = "video"
     private var durMs = 0L
-    private val items = mutableListOf<Pair<Double, String>>()
+    private val items = java.util.concurrent.CopyOnWriteArrayList<Pair<Double, String>>()
     // Filigrane / pub incrustée : texte identique, position fixe, présent dans presque toutes les images analysées
     private class Wm(val raw: String, val text: String, val cx: Float, val cy: Float, var n: Int, val from: Int)
     private val wm = mutableListOf<Wm>()
@@ -132,7 +132,7 @@ class MainActivity : Activity() {
     private val pquota = LinkedHashMap<String, String>()
     private val pmodel = LinkedHashMap<String, String>()
     private val perr = LinkedHashMap<String, String>()
-    private val retraSet = HashSet<String>()
+    private val retraSet: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     private val pReset = HashMap<String, Long>()
     @Volatile private var autoGlN = 0
     private lateinit var key4: EditText
@@ -144,7 +144,7 @@ class MainActivity : Activity() {
     private lateinit var ptxt: TextView
     private val asr = ArrayList<Seg>()
     private var asrDone = 0.0
-    private val zhFix = HashMap<String, String>()
+    private val zhFix = java.util.concurrent.ConcurrentHashMap<String, String>()
     @Volatile private var useAsr = false
     @Volatile private var asrNote = ""
     @Volatile private var lastFix = HashMap<Int, String>()
@@ -243,7 +243,7 @@ class MainActivity : Activity() {
         }
         col.addView(cbAsr)
         cbPipe = CheckBox(this).apply {
-            text = "Traduire pendant l’analyse (plus rapide ; désactivé si la comparaison audio est cochée)"
+            text = "Traduire pendant l’analyse (plus rapide ; le fichier .srt se met à jour au fur et à mesure)"
             isChecked = getSharedPreferences("p", 0).getBoolean("pipe", true)
         }
         col.addView(cbPipe)
@@ -585,7 +585,7 @@ class MainActivity : Activity() {
 
     private fun loadState() {
         items.clear(); memo.clear(); offlineKeys.clear(); srcMap.clear(); retraSet.clear(); done = 0.0; cues = listOf(); savedStart = 0.0
-        asr.clear(); asrDone = 0.0; zhFix.clear(); synchronized(wm) { wm.clear() }; wmFrames = 0
+        rEnd = 0.0; asr.clear(); asrDone = 0.0; zhFix.clear(); synchronized(wm) { wm.clear() }; wmFrames = 0
         val f = sf(); if (!f.exists()) return
         val o = JSONObject(f.readText())
         done = o.optDouble("done", 0.0); savedTop = o.optInt("tp", 80); savedBot = o.optInt("bt", 98); savedStart = o.optDouble("rs", 0.0)
@@ -764,6 +764,7 @@ class MainActivity : Activity() {
 
     private fun buildCues(src: List<Pair<Double, String>> = items): List<Cue> {
         val out = mutableListOf<Cue>(); val hh = STEP / 2; val dur = if (rEnd > 0) rEnd else durMs / 1000.0
+        val src = src.filter { it.first - hh < dur }   // rien après la « Fin » choisie
         val texts = removeFixed(src.map { stripWm(it.second) })
         var votes = HashMap<String, Double>()
         for (k in src.indices) {
@@ -831,7 +832,7 @@ class MainActivity : Activity() {
         if (re <= rs) { st.text = "La fin doit être après le début."; return }
         useAsr = cbAsr.isChecked
         val noTr = cbNoTr.isChecked
-        val pipe = cbPipe.isChecked && !useAsr && !noTr
+        val pipe = cbPipe.isChecked && !noTr
         getSharedPreferences("p", 0).edit().putBoolean("pipe", cbPipe.isChecked).apply()
         getSharedPreferences("p", 0).edit().putBoolean("asr", useAsr).apply()
         if (savedStart != rs) { asr.clear(); asrDone = 0.0 }
@@ -877,7 +878,20 @@ class MainActivity : Activity() {
                             lastPipe = items.size
                             val snap = items.toList().dropLast(1)
                             trThread = Thread {
-                                try { cues = buildCues(snap); translateAll(k, k2, k3) } catch (e: Exception) {}
+                                try {
+                                    if (useAsr) runAsr(minOf(re, snap.last().first + 3.0))   // le son vérifie d'abord ce bloc
+                                    if (!stop) {
+                                        val part = buildCues(snap); attachHints(part); part.forEach { it.ar = memo[it.zh] ?: "" }; cues = part
+                                        translateAll(k, k2, k3)
+                                        part.forEach { it.ar = memo[it.zh] ?: "" }
+                                        saveState()
+                                        if (part.isNotEmpty() && part.all { it.ar.isNotEmpty() }) {
+                                            exportAll()   // ar.NomVideo.srt mis à jour pendant l'analyse
+                                            notifyProgress("Sous-titres prêts jusqu’à ${hms(part.last().end)}")
+                                            runOnUiThread { playB.isEnabled = true }
+                                        }
+                                    }
+                                } catch (e: Exception) { ui("Bloc non traduit (${e.message}). Il sera repris à la fin.") }
                             }.also { it.start() }
                         }
                         if (System.currentTimeMillis() - ls > 20000) { saveState(); ls = System.currentTimeMillis(); notifyProgress("Analyse ${hms(t)} / ${hms(dur)}") }
@@ -2109,8 +2123,14 @@ class MainActivity : Activity() {
                 put(MediaStore.Downloads.DISPLAY_NAME, name)
                 put(MediaStore.Downloads.MIME_TYPE, "application/x-subrip")
             }
+            val data = ("\uFEFF" + text).toByteArray()
+            val pr = getSharedPreferences("dl", 0)
+            pr.getString(name, null)?.let { old ->
+                try { contentResolver.openOutputStream(Uri.parse(old), "wt")!!.use { it.write(data) }; return } catch (e: Exception) {}
+            }
             val u = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v)!!
-            contentResolver.openOutputStream(u)!!.use { it.write(("\uFEFF" + text).toByteArray()) }
+            contentResolver.openOutputStream(u)!!.use { it.write(data) }
+            pr.edit().putString(name, u.toString()).apply()
         }
         if (withAr) put("ar.$base.srt", srt { it.ar })
         put("zh.$base.srt", srt { zhOf(it) })
