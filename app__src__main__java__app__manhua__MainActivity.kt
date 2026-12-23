@@ -573,7 +573,7 @@ class MainActivity : Activity() {
             } catch (e: Exception) {}
             saveGl(); return
         }
-        val o = JSONObject().put("done", done).put("tp", savedTop).put("bt", savedBot).put("rs", savedStart)
+        val o = JSONObject().put("done", done).put("tp", savedTop).put("bt", savedBot).put("rs", savedStart).put("mk", mkDone)
         o.put("items", JSONArray().also { a -> items.forEach { a.put(JSONArray().put(it.first).put(it.second)) } })
         o.put("memo", JSONObject(memo.toMap())).put("g", JSONObject(glossary.toMap())).put("off", JSONArray(offlineKeys.toList())).put("src", JSONObject(srcMap.toMap())).put("ret", JSONArray(retraSet.toList()))
         o.put("ad", asrDone).put("zf", JSONObject(zhFix.toMap()))
@@ -584,11 +584,11 @@ class MainActivity : Activity() {
     }
 
     private fun loadState() {
-        items.clear(); memo.clear(); offlineKeys.clear(); srcMap.clear(); retraSet.clear(); done = 0.0; cues = listOf(); savedStart = 0.0
+        items.clear(); memo.clear(); offlineKeys.clear(); srcMap.clear(); retraSet.clear(); done = 0.0; cues = listOf(); savedStart = 0.0; mkDone = false; mk = null
         rEnd = 0.0; asr.clear(); asrDone = 0.0; zhFix.clear(); synchronized(wm) { wm.clear() }; wmFrames = 0
         val f = sf(); if (!f.exists()) return
         val o = JSONObject(f.readText())
-        done = o.optDouble("done", 0.0); savedTop = o.optInt("tp", 80); savedBot = o.optInt("bt", 98); savedStart = o.optDouble("rs", 0.0)
+        mkDone = o.optBoolean("mk"); done = o.optDouble("done", 0.0); savedTop = o.optInt("tp", 80); savedBot = o.optInt("bt", 98); savedStart = o.optDouble("rs", 0.0)
         val a = o.getJSONArray("items")
         for (i in 0 until a.length()) { val x = a.getJSONArray(i); items.add(x.getDouble(0) to x.getString(1)) }
         val m = o.getJSONObject("memo"); m.keys().forEach { memo[it] = m.getString(it) }
@@ -619,6 +619,89 @@ class MainActivity : Activity() {
         val t = (f.height * tp / 100f).toInt().coerceIn(0, f.height - 9)
         val b = maxOf((f.height * bt / 100f).toInt(), t + 8).coerceAtMost(f.height)
         return Bitmap.createBitmap(f, 0, t, f.width, b - t)
+    }
+
+    // ---- Filigrane : pixels qui ne bougent jamais dans la zone des sous-titres ----
+    private var mkDone = false
+    private var mkW = 0
+    private var mkH = 0
+    @Volatile private var mk: BooleanArray? = null
+    private var mkGray = IntArray(0)
+
+    private fun grays(b: Bitmap): IntArray {
+        val p = IntArray(b.width * b.height); b.getPixels(p, 0, b.width, 0, 0, b.width, b.height)
+        return IntArray(p.size) { (Color.red(p[it]) + Color.green(p[it]) + Color.blue(p[it])) / 3 }
+    }
+
+    private fun learnMask(r: MediaMetadataRetriever, ct: Int, cb: Int) {
+        mk = null
+        var w = 0; var h = 0; var n = 0
+        var hits = IntArray(0); var sum = IntArray(0)
+        for (k in 0 until 150) {
+            if (stop) return
+            ui("Recherche du filigrane : ${k + 1} / 150")
+            val us = (durMs * 1000.0 * (k + 0.5) / 150).toLong()
+            val f = r.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC) ?: continue
+            val b = band(f, ct, cb)
+            if (w == 0) { w = b.width; h = b.height; hits = IntArray(w * h); sum = IntArray(w * h) }
+            if (b.width == w && b.height == h) {
+                val g = grays(b); n++
+                for (y in 0 until h - 1) for (x in 0 until w - 1) {
+                    val i = y * w + x
+                    sum[i] += g[i]
+                    if (abs(g[i + 1] - g[i]) + abs(g[i + w] - g[i]) > 40) hits[i]++   // contour présent à cet endroit
+                }
+            }
+            if (b !== f) b.recycle()
+            f.recycle()
+        }
+        if (n < 40) return
+        val rad = maxOf(2, h / 45)
+        val m = BooleanArray(w * h); var count = 0
+        for (y in 0 until h) for (x in 0 until w) {
+            if (hits[y * w + x] < n * 0.6) continue   // les sous-titres changent, le filigrane reste
+            for (yy in maxOf(0, y - rad)..minOf(h - 1, y + rad)) for (xx in maxOf(0, x - rad)..minOf(w - 1, x + rad)) {
+                if (!m[yy * w + xx]) { m[yy * w + xx] = true; count++ }
+            }
+        }
+        if (count == 0 || count > w * h * 0.3) return   // rien de fixe, ou image trop immobile : on ne touche à rien
+        mkW = w; mkH = h; mkGray = IntArray(w * h) { sum[it] / n }; mk = m
+    }
+
+    // Efface le filigrane ; garde les pixels très différents de sa couleur (sous-titre qui passe dessus)
+    private fun erase(b: Bitmap): Bitmap {
+        val m = mk ?: return b
+        if (b.width != mkW || b.height != mkH) return b
+        val w = mkW; val p = IntArray(w * mkH); b.getPixels(p, 0, w, 0, 0, w, mkH)
+        val del = BooleanArray(p.size) { m[it] && abs((Color.red(p[it]) + Color.green(p[it]) + Color.blue(p[it])) / 3 - mkGray[it]) <= 70 }
+        for (y in 0 until mkH) {
+            var x = 0
+            while (x < w) {
+                if (!del[y * w + x]) { x++; continue }
+                var e = x
+                while (e < w && del[y * w + e]) e++
+                val l = if (x > 0) p[y * w + x - 1] else if (e < w) p[y * w + e] else Color.BLACK
+                val rt = if (e < w) p[y * w + e] else l
+                for (i in x until e) {
+                    val q = (i - x + 1f) / (e - x + 1f)
+                    p[y * w + i] = Color.rgb(
+                        (Color.red(l) + (Color.red(rt) - Color.red(l)) * q).toInt(),
+                        (Color.green(l) + (Color.green(rt) - Color.green(l)) * q).toInt(),
+                        (Color.blue(l) + (Color.blue(rt) - Color.blue(l)) * q).toInt())
+                }
+                x = e
+            }
+        }
+        val out = Bitmap.createBitmap(w, mkH, Bitmap.Config.ARGB_8888)
+        out.setPixels(p, 0, w, 0, 0, w, mkH)
+        return out
+    }
+
+    private fun cleanBand(f: Bitmap, tp: Int, bt: Int): Bitmap {
+        val b = band(f, tp, bt)
+        val o = erase(b)
+        if (o !== b && b !== f) b.recycle()
+        return o
     }
 
     private fun sig(b: Bitmap): IntArray {
@@ -791,7 +874,7 @@ class MainActivity : Activity() {
         for (n in 0 until 3) {
             val mid = (lo + hi) / 2
             val f = r.getFrameAtTime((mid * 1_000_000).toLong(), MediaMetadataRetriever.OPTION_CLOSEST) ?: break
-            val b = band(f, ct, cb)
+            val b = cleanBand(f, ct, cb)
             val x = norm(stripWm(clean(Tasks.await(rec.process(InputImage.fromBitmap(b, 0))).text)))
             if (b !== f) b.recycle()
             f.recycle()
@@ -849,6 +932,19 @@ class MainActivity : Activity() {
         Thread {
             try {
                 val dur = re
+                if (!mkDone || done < dur) {
+                    val mr = retr()
+                    learnMask(mr, ct, cb)
+                    mr.release()
+                    if (stop) { ui("Arrêté. Relance l’analyse pour reprendre."); return@Thread }
+                    val pv = preview
+                    if (mk != null && pv != null) {
+                        val shown = cleanBand(pv, ct, cb)
+                        runOnUiThread { img.setImageBitmap(shown); android.widget.Toast.makeText(this, "Filigrane effacé : vérifie l’image", android.widget.Toast.LENGTH_LONG).show() }
+                        if (!mkDone) { items.clear(); synchronized(wm) { wm.clear() }; wmFrames = 0; done = rs }   // relire sans le filigrane
+                    } else runOnUiThread { android.widget.Toast.makeText(this, "Aucun filigrane fixe trouvé", android.widget.Toast.LENGTH_LONG).show() }
+                    mkDone = true
+                }
                 if (done < dur) {
                     val r = retr()
                     val rec = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
@@ -861,7 +957,7 @@ class MainActivity : Activity() {
                     while (t < dur && !stop) {
                         val f = r.getFrameAtTime((t * 1_000_000).toLong(), MediaMetadataRetriever.OPTION_CLOSEST)
                         if (f != null) {
-                            val b = band(f, ct, cb); val s = sig(b); val p = prev
+                            val b = cleanBand(f, ct, cb); val s = sig(b); val p = prev
                             if (p == null || diff(p, s) > 6) {
                                 prev = s
                                 val txt = ocr(rec, b)
