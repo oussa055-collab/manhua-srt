@@ -150,6 +150,8 @@ class MainActivity : Activity() {
     @Volatile private var lastFix = HashMap<Int, String>()
     private lateinit var cbAsr: CheckBox
     private lateinit var cbPipe: CheckBox
+    private lateinit var cbFine: CheckBox
+    private lateinit var cbFlux: CheckBox
     private lateinit var cbNoTr: CheckBox
     @Volatile private var phase = ""
     @Volatile private var phaseInfo = ""
@@ -247,6 +249,18 @@ class MainActivity : Activity() {
             isChecked = getSharedPreferences("p", 0).getBoolean("pipe", true)
         }
         col.addView(cbPipe)
+        cbFine = CheckBox(this).apply {
+            text = "Haute précision du minutage (lecture beaucoup plus lente). Décochée : moyenne, rapide"
+            isChecked = getSharedPreferences("p", 0).getBoolean("fine", false)
+            setTextColor(cbPipe.currentTextColor)
+        }
+        col.addView(cbFine)
+        cbFlux = CheckBox(this).apply {
+            text = "Lecture continue (ESSAI, sur vidéos courtes) : une seule passe, minutage précis"
+            isChecked = getSharedPreferences("p", 0).getBoolean("flux", false)
+            setTextColor(cbPipe.currentTextColor)
+        }
+        col.addView(cbFlux)
         cbNoTr = CheckBox(this).apply {
             text = "Analyser seulement (OCR + son sur toute la plage), sans traduction"
         }
@@ -704,6 +718,126 @@ class MainActivity : Activity() {
         return o
     }
 
+    // ---- Lecture continue : la vidéo est décodée une seule fois, chaque image arrive avec son heure ----
+    private fun readStream(rec: TextRecognizer, ct: Int, cb: Int, dur: Double, tick: (Double) -> Unit) {
+        val ex = android.media.MediaExtractor()
+        var dec: android.media.MediaCodec? = null
+        try {
+            ex.setDataSource(this, uri!!, null)
+            val track = (0 until ex.trackCount).first { ex.getTrackFormat(it).getString(android.media.MediaFormat.KEY_MIME)!!.startsWith("video/") }
+            val fmt = ex.getTrackFormat(track)
+            if (fmt.containsKey("rotation-degrees") && fmt.getInteger("rotation-degrees") != 0) throw IllegalStateException("vidéo pivotée")
+            ex.selectTrack(track)
+            val t0 = maxOf(0L, ex.sampleTime) / 1e6
+            fmt.setInteger(android.media.MediaFormat.KEY_COLOR_FORMAT, android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+            val d = android.media.MediaCodec.createDecoderByType(fmt.getString(android.media.MediaFormat.KEY_MIME)!!)
+            dec = d
+            d.configure(fmt, null, null, 0)
+            d.start()
+            ex.seekTo(((done + t0) * 1e6).toLong(), android.media.MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            val info = android.media.MediaCodec.BufferInfo()
+            var inEnd = false; var outEnd = false
+            var next = done; var lastOcr = -10.0; var lastTick = done
+            var ref: BooleanArray? = null
+            var last = items.lastOrNull()?.second ?: ""
+            var alive = System.currentTimeMillis()
+            while (!outEnd && !stop) {
+                if (!inEnd) {
+                    val i = d.dequeueInputBuffer(5000)
+                    if (i >= 0) {
+                        val n = ex.readSampleData(d.getInputBuffer(i)!!, 0)
+                        if (n < 0) { d.queueInputBuffer(i, 0, 0, 0, android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM); inEnd = true }
+                        else { d.queueInputBuffer(i, 0, n, ex.sampleTime, 0); ex.advance() }
+                    }
+                }
+                val o = d.dequeueOutputBuffer(info, 5000)
+                if (o < 0) {
+                    if (System.currentTimeMillis() - alive > 20000) throw IllegalStateException("le décodeur ne répond plus")
+                    continue
+                }
+                alive = System.currentTimeMillis()
+                outEnd = info.flags and android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+                val t = info.presentationTimeUs / 1e6 - t0
+                if (info.size > 0 && t >= next && t < dur) {
+                    next = t + 0.095   // environ 10 images comparées par seconde
+                    val image = d.getOutputImage(o) ?: throw IllegalStateException("image illisible")
+                    try {
+                        if (image.format != android.graphics.ImageFormat.YUV_420_888) throw IllegalStateException("format d’image non géré")
+                        val now = textPixels(image, ct, cb)
+                        val old = ref
+                        var changed = old == null
+                        if (old != null && old.size == now.size) {
+                            var x = 0; var u = 0
+                            for (k in now.indices) { if (now[k] != old[k]) x++; if (now[k] || old[k]) u++ }
+                            changed = u > 15 && x > u * 0.35
+                        }
+                        // OCR seulement si les pixels changent (ou chaque seconde par sécurité)
+                        if (old == null || (changed && t - lastOcr >= 0.2) || t - lastOcr >= 1.0) {
+                            ref = now; lastOcr = t
+                            val raw = bandFromImage(image, ct, cb)
+                            val b = erase(raw)
+                            val txt = ocr(rec, b)
+                            if (b !== raw) b.recycle()
+                            raw.recycle()
+                            if (norm(txt) != norm(last)) { items.add((t + STEP / 2) to txt); last = txt }
+                        }
+                    } finally { image.close() }
+                }
+                d.releaseOutputBuffer(o, false)
+                if (t >= dur) break
+                if (t - lastTick >= 1.0) { lastTick = t; done = t; tick(t) }
+            }
+            if (!stop) done = dur
+        } finally {
+            try { dec?.stop() } catch (e: Exception) {}
+            dec?.release()
+            ex.release()
+        }
+    }
+
+    // Contours clairs (lettres blanches ou jaunes) de la zone des sous-titres, sans le filigrane
+    private fun textPixels(im: android.media.Image, ct: Int, cb: Int): BooleanArray {
+        val c = im.cropRect; val w = c.width(); val h = c.height()
+        val top = (h * ct / 100f).toInt().coerceIn(0, h - 9)
+        val bh = maxOf((h * cb / 100f).toInt(), top + 8).coerceAtMost(h) - top
+        val pl = im.planes[0]; val buf = pl.buffer; val rs = pl.rowStride; val ps = pl.pixelStride
+        val m = if (w == mkW && bh == mkH) mk else null
+        val out = BooleanArray((w / 3) * (bh / 3))
+        for (j in 0 until bh / 3) for (i in 0 until w / 3) {
+            val x = i * 3; val y = j * 3
+            if (x + 2 >= w || (m != null && m[y * w + x])) continue
+            val at = (c.top + top + y) * rs + (c.left + x) * ps
+            val a = buf.get(at).toInt() and 255; val z = buf.get(at + 2 * ps).toInt() and 255
+            out[j * (w / 3) + i] = maxOf(a, z) > 170 && abs(a - z) > 50
+        }
+        return out
+    }
+
+    private fun bandFromImage(im: android.media.Image, ct: Int, cb: Int): Bitmap {
+        val c = im.cropRect; val w = c.width(); val h = c.height()
+        val top = (h * ct / 100f).toInt().coerceIn(0, h - 9)
+        val bh = maxOf((h * cb / 100f).toInt(), top + 8).coerceAtMost(h) - top
+        val y = im.planes[0]; val u = im.planes[1]; val v = im.planes[2]
+        val yb = y.buffer; val ub = u.buffer; val vb = v.buffer
+        val px = IntArray(w * bh)
+        for (j in 0 until bh) {
+            val sy = c.top + top + j
+            for (i in 0 until w) {
+                val sx = c.left + i
+                val l = 1192 * maxOf(0, (yb.get(sy * y.rowStride + sx * y.pixelStride).toInt() and 255) - 16)
+                val cu = (ub.get((sy / 2) * u.rowStride + (sx / 2) * u.pixelStride).toInt() and 255) - 128
+                val cv = (vb.get((sy / 2) * v.rowStride + (sx / 2) * v.pixelStride).toInt() and 255) - 128
+                val r = ((l + 1634 * cv) shr 10).coerceIn(0, 255)
+                val g = ((l - 833 * cv - 400 * cu) shr 10).coerceIn(0, 255)
+                val bl = ((l + 2066 * cu) shr 10).coerceIn(0, 255)
+                px[j * w + i] = Color.rgb(r, g, bl)
+            }
+        }
+        val out = Bitmap.createBitmap(w, bh, Bitmap.Config.ARGB_8888)
+        out.setPixels(px, 0, w, 0, 0, w, bh)
+        return out
+    }
+
     private fun sig(b: Bitmap): IntArray {
         val s = Bitmap.createScaledBitmap(b, 48, 12, true)
         val p = IntArray(576); s.getPixels(p, 0, 48, 0, 0, 48, 12)
@@ -916,6 +1050,10 @@ class MainActivity : Activity() {
         useAsr = cbAsr.isChecked
         val noTr = cbNoTr.isChecked
         val pipe = cbPipe.isChecked && !noTr
+        val fine = cbFine.isChecked
+        val flux = cbFlux.isChecked
+        getSharedPreferences("p", 0).edit().putBoolean("flux", flux).apply()
+        getSharedPreferences("p", 0).edit().putBoolean("fine", fine).apply()
         getSharedPreferences("p", 0).edit().putBoolean("pipe", cbPipe.isChecked).apply()
         getSharedPreferences("p", 0).edit().putBoolean("asr", useAsr).apply()
         if (savedStart != rs) { asr.clear(); asrDone = 0.0 }
@@ -954,22 +1092,7 @@ class MainActivity : Activity() {
                     var ls = System.currentTimeMillis()
                     var trThread: Thread? = null
                     var lastPipe = items.size
-                    while (t < dur && !stop) {
-                        val f = r.getFrameAtTime((t * 1_000_000).toLong(), MediaMetadataRetriever.OPTION_CLOSEST)
-                        if (f != null) {
-                            val b = cleanBand(f, ct, cb); val s = sig(b); val p = prev
-                            if (p == null || diff(p, s) > 6) {
-                                prev = s
-                                val txt = ocr(rec, b)
-                                if (norm(txt) != norm(last)) {
-                                    val at = if (items.isNotEmpty() && t - STEP >= rs) edge(r, rec, ct, cb, t - STEP, t, last, txt) else t
-                                    items.add(at to txt); last = txt
-                                }
-                            }
-                            if (b !== f) b.recycle()
-                            f.recycle()
-                        }
-                        t += STEP; done = t
+                    fun tick(t: Double) {
                         if (pipe && items.size - lastPipe >= 40 && trThread?.isAlive != true) {
                             lastPipe = items.size
                             val snap = items.toList().dropLast(1)
@@ -993,6 +1116,30 @@ class MainActivity : Activity() {
                         if (System.currentTimeMillis() - ls > 20000) { saveState(); ls = System.currentTimeMillis(); notifyProgress("Analyse ${hms(t)} / ${hms(dur)}") }
                         phaseInfo = "Analyse ${hms(t)} / ${hms(dur)} · ${items.size} changements"; phase = "analyse"
                         ui(phaseInfo); runOnUiThread { renderPanel() }
+                    }
+                    if (flux) {
+                        try { readStream(rec, ct, cb, dur) { tick(it) } }
+                        catch (e: Exception) { ui("Lecture continue impossible (${e.message}) : ancienne méthode.") }
+                        last = items.lastOrNull()?.second ?: ""
+                        t = done
+                    }
+                    while (t < dur && !stop) {
+                        val f = r.getFrameAtTime((t * 1_000_000).toLong(), MediaMetadataRetriever.OPTION_CLOSEST)
+                        if (f != null) {
+                            val b = cleanBand(f, ct, cb); val s = sig(b); val p = prev
+                            if (p == null || diff(p, s) > 6) {
+                                prev = s
+                                val txt = ocr(rec, b)
+                                if (norm(txt) != norm(last)) {
+                                    val at = if (fine && items.isNotEmpty() && t - STEP >= rs) edge(r, rec, ct, cb, t - STEP, t, last, txt) else t
+                                    items.add(at to txt); last = txt
+                                }
+                            }
+                            if (b !== f) b.recycle()
+                            f.recycle()
+                        }
+                        t += STEP; done = t
+                        tick(t)
                     }
                     r.release(); saveState()
                     while (trThread?.isAlive == true) { ui("Fin de la traduction du bloc en cours…"); Thread.sleep(500) }
