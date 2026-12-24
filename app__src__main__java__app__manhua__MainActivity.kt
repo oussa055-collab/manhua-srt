@@ -1092,29 +1092,33 @@ class MainActivity : Activity() {
                     var ls = System.currentTimeMillis()
                     var trThread: Thread? = null
                     var lastPipe = items.size
+                    var pipeNote = ""
                     fun tick(t: Double) {
                         if (pipe && items.size - lastPipe >= 40 && trThread?.isAlive != true) {
                             lastPipe = items.size
                             val snap = items.toList().dropLast(1)
                             trThread = Thread {
                                 try {
+                                    pipeNote = " · bloc jusqu’à ${hms(snap.last().first)} en traduction"
                                     if (useAsr) runAsr(minOf(re, snap.last().first + 3.0))   // le son vérifie d'abord ce bloc
                                     if (!stop) {
                                         val part = buildCues(snap); attachHints(part); part.forEach { it.ar = memo[it.zh] ?: "" }; cues = part
                                         translateAll(k, k2, k3)
                                         part.forEach { it.ar = memo[it.zh] ?: "" }
                                         saveState()
-                                        if (part.isNotEmpty() && part.all { it.ar.isNotEmpty() }) {
+                                        val ready = part.count { it.ar.isNotEmpty() }
+                                        pipeNote = " · $ready / ${part.size} lignes traduites"
+                                        if (ready > 0) {
                                             exportAll()   // ar.NomVideo.srt mis à jour pendant l'analyse
                                             notifyProgress("Sous-titres prêts jusqu’à ${hms(part.last().end)}")
                                             runOnUiThread { playB.isEnabled = true }
                                         }
                                     }
-                                } catch (e: Exception) { ui("Bloc non traduit (${e.message}). Il sera repris à la fin.") }
+                                } catch (e: Exception) { pipeNote = " · bloc non traduit : ${e.message}" }
                             }.also { it.start() }
                         }
                         if (System.currentTimeMillis() - ls > 20000) { saveState(); ls = System.currentTimeMillis(); notifyProgress("Analyse ${hms(t)} / ${hms(dur)}") }
-                        phaseInfo = "Analyse ${hms(t)} / ${hms(dur)} · ${items.size} changements"; phase = "analyse"
+                        phaseInfo = "Analyse ${hms(t)} / ${hms(dur)} · ${items.size} changements" + pipeNote; phase = "analyse"
                         ui(phaseInfo); runOnUiThread { renderPanel() }
                     }
                     if (flux) {
