@@ -210,14 +210,14 @@ class MainActivity : Activity() {
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(36), dp(16), dp(24)) }
         col.addView(TextView(this).apply { text = "Manhua · sous-titres chinois → arabe"; textSize = 20f })
         col.addView(btn("1. Choisir la vidéo") {
-            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("video/*").addCategory(Intent.CATEGORY_OPENABLE), 1)
+            if (!running) browse()
         })
-        col.addView(btn("Vidéos du dossier de sortie (sans les supprimées)") { if (!running) folderVideos() })
         img = ImageView(this).apply { adjustViewBounds = true }
         col.addView(img)
         col.addView(TextView(this).apply { text = "Ligne rouge = début des sous-titres (tout ce qui est dessous est lu)" })
         sTop = bar(95, 80); sBot = bar(100, 98)
         col.addView(sTop)
+        col.addView(btn("▶ Voir / ajuster la ligne rouge dans la vidéo") { if (!running && uri != null) linePreview(sTop.progress, 0) })
         key = EditText(this).apply {
             hint = "Clé Gemini (AQ… ou AIza…) ou Claude (sk-ant…)"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
@@ -500,6 +500,15 @@ class MainActivity : Activity() {
             }
             return
         }
+        if (rq == 7) {
+            val tu = d?.data
+            if (rc == RESULT_OK && tu != null) {
+                try { contentResolver.takePersistableUriPermission(tu, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (e: Exception) {}
+                getSharedPreferences("p", 0).edit().putString("root", tu.toString()).apply()
+                browse()
+            }
+            return
+        }
         if (rq == 4) {
             val su = d?.data
             if (rc == RESULT_OK && su != null) translateSrtFile(su)
@@ -535,13 +544,18 @@ class MainActivity : Activity() {
                     }
                     drawPreview(); renderPanel(); goB.isEnabled = true
                     playB.isEnabled = cues.isNotEmpty() && cues.all { it.ar.isNotEmpty() }
-                    st.text = "Durée ${hms(durMs / 1000.0)}." + if (items.isNotEmpty()) " Progression retrouvée : ${hms(done)}." else " Ajuste la zone rouge puis lance l’analyse."
+                    st.text = "Durée ${hms(durMs / 1000.0)}." + if (items.isNotEmpty()) " Progression retrouvée : ${hms(done)}." else ""
+                    if (items.isEmpty()) autoLine()
                 }
             } catch (e: Exception) { ui("Vidéo illisible : $e") }
         }.start()
     }
 
-    private fun zoneKey() = "z" + uri.toString().hashCode()
+    private fun vkey(): String {
+        val u = uri ?: return "null"
+        return try { if (DocumentsContract.isDocumentUri(this, u)) DocumentsContract.buildDocumentUri(u.authority, DocumentsContract.getDocumentId(u)).toString() else u.toString() } catch (e: Exception) { u.toString() }
+    }
+    private fun zoneKey() = "z" + vkey().hashCode()
     private fun saveZone() {
         if (uri == null || !::sTop.isInitialized || !::sBot.isInitialized) return
         getSharedPreferences("zones", 0).edit().putString(zoneKey(), "${sTop.progress},${sBot.progress}").apply()
@@ -550,9 +564,9 @@ class MainActivity : Activity() {
     private fun ui(s: String) { runOnUiThread { st.text = s } }
     private fun retr() = MediaMetadataRetriever().also { it.setDataSource(this, uri) }
     private fun hms(t: Double): String { val s = t.toLong(); return "%d:%02d:%02d".format(s / 3600, s % 3600 / 60, s % 60) }
-    private fun ver() = getSharedPreferences("ver", 0).getInt("v" + uri.toString().hashCode(), 1)
+    private fun ver() = getSharedPreferences("ver", 0).getInt("v" + vkey().hashCode(), 1)
     private fun sfx() = if (srtMode || ver() < 2) "" else ver().toString()
-    private fun sf() = File(filesDir, "s${uri.toString().hashCode()}" + (if (ver() > 1) "_v${ver()}" else "") + ".json")
+    private fun sf() = File(filesDir, "s${vkey().hashCode()}" + (if (ver() > 1) "_v${ver()}" else "") + ".json")
     private fun allCues(): List<Cue> = if (srtMode || keep.isEmpty()) cues else (keep + cues).sortedBy { it.start }
 
     private fun drawPreview() {
@@ -1393,27 +1407,108 @@ class MainActivity : Activity() {
             val old = allCues().filter { it.end <= rs || it.start >= re }
             old.forEach { if (it.ar.isEmpty()) it.ar = memo[it.zh] ?: "" }
             saveState()
-            getSharedPreferences("ver", 0).edit().putInt("v" + uri.toString().hashCode(), next).apply()
+            getSharedPreferences("ver", 0).edit().putInt("v" + vkey().hashCode(), next).apply()
             loadState()
             keep.addAll(old)
             start()
         }
     }
 
-    private fun folderVideos() {
-        val tree = getSharedPreferences("p", 0).getString("tree", null)?.let { Uri.parse(it) }
-        if (tree == null) { st.text = "Choisis d’abord le dossier de sortie (celui des vidéos)."; return }
-        val names = ArrayList<String>(); val ids = ArrayList<String>()
+    private fun pickRoot() = startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 7)
+
+    // liste lue en direct : ce qui est supprimé n'apparaît plus
+    private fun browse(dir: String? = null) {
+        val tree = getSharedPreferences("p", 0).getString("root", null)?.let { Uri.parse(it) } ?: return pickRoot()
+        val found = ArrayList<Triple<String, String, Boolean>>()
         try {
-            val kids = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
-            contentResolver.query(kids, arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE), null, null, null)?.use {
-                while (it.moveToNext()) if (it.getString(2).startsWith("video/")) { ids.add(it.getString(0)); names.add(it.getString(1)) }
+            val kids = DocumentsContract.buildChildDocumentsUriUsingTree(tree, dir ?: DocumentsContract.getTreeDocumentId(tree))
+            contentResolver.query(kids, arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE), null, null, null)!!.use {
+                while (it.moveToNext()) {
+                    val folder = it.getString(2) == DocumentsContract.Document.MIME_TYPE_DIR
+                    val name = it.getString(1)
+                    if (!name.startsWith(".") && (folder || it.getString(2).startsWith("video/"))) found.add(Triple(it.getString(0), name, folder))
+                }
             }
-        } catch (e: Exception) { st.text = "Dossier illisible : ${e.message}"; return }
-        if (names.isEmpty()) { st.text = "Aucune vidéo dans ce dossier."; return }
-        AlertDialog.Builder(this).setTitle("Choisir la vidéo").setItems(names.toTypedArray()) { _, i ->
-            onActivityResult(1, RESULT_OK, Intent().setData(DocumentsContract.buildDocumentUriUsingTree(tree, ids[i])))
-        }.show()
+        } catch (e: Exception) { return pickRoot() }
+        found.sortWith(compareBy<Triple<String, String, Boolean>> { !it.third }.thenBy { it.second })
+        val labels = found.map { (if (it.third) "📁 " else "🎬 ") + it.second }.toTypedArray()
+        val d = AlertDialog.Builder(this).setTitle(if (found.isEmpty()) "Aucune vidéo ici" else "Choisir la vidéo")
+            .setItems(labels) { _, i ->
+                val f = found[i]
+                if (f.third) browse(f.first)
+                else onActivityResult(1, RESULT_OK, Intent().setData(DocumentsContract.buildDocumentUriUsingTree(tree, f.first)))
+            }
+            .setNeutralButton("Changer de dossier") { _, _ -> pickRoot() }
+        if (dir != null) d.setNegativeButton("Retour") { _, _ -> browse() }
+        d.show()
+    }
+
+    // cherche où s'affichent les sous-titres, puis demande confirmation
+    private fun autoLine() {
+        goB.isEnabled = false
+        st.text = "Recherche des sous-titres…"
+        val target = uri
+        Thread {
+            val tops = ArrayList<Pair<Float, Int>>()
+            val seen = HashSet<String>()
+            try {
+                val r = retr()
+                val rec = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+                for (i in 1..30) {
+                    val ms = (durMs * i / 33).toInt()
+                    val f = r.getFrameAtTime(ms * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC) ?: continue
+                    val half = Bitmap.createBitmap(f, 0, f.height / 2, f.width, f.height - f.height / 2)
+                    for (ln in Tasks.await(rec.process(InputImage.fromBitmap(half, 0))).textBlocks.flatMap { it.lines }) {
+                        val bb = ln.boundingBox ?: continue
+                        val zh = ln.text.filter { it in '\u4e00'..'\u9fff' }
+                        if (zh.length >= 4 && abs(bb.exactCenterX() / half.width - 0.5f) < 0.15f && seen.add(zh))
+                            tops.add((f.height / 2 + bb.top).toFloat() / f.height to ms)
+                    }
+                }
+                rec.close(); r.release()
+            } catch (e: Exception) {}
+            runOnUiThread {
+                if (uri != target || isFinishing) return@runOnUiThread
+                goB.isEnabled = true
+                val mid = tops.sortedBy { it.first }.getOrNull(tops.size / 2)
+                if (tops.size < 3 || mid == null) {
+                    st.text = "Sous-titres non trouvés : place la ligne toi-même."
+                    linePreview(sTop.progress, 0)
+                } else {
+                    st.text = "Vérifie la ligne puis confirme."
+                    linePreview((mid.first * 100).toInt() - 4, mid.second)
+                }
+            }
+        }.start()
+    }
+
+    private fun linePreview(start: Int, atMs: Int) {
+        var pct = start.coerceIn(30, 95)
+        fun dp(x: Int) = (x * resources.displayMetrics.density).toInt()
+        fun btn(t: String, f: () -> Unit) = Button(this).apply { text = t; setOnClickListener { f() } }
+        val dlg = android.app.Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val frame = android.widget.FrameLayout(this)
+        val vv = VideoView(this)
+        val line = View(this).apply { setBackgroundColor(Color.RED) }
+        frame.addView(vv, android.widget.FrameLayout.LayoutParams(-1, -2, Gravity.CENTER))
+        frame.addView(line, android.widget.FrameLayout.LayoutParams(-1, dp(2), Gravity.TOP))
+        fun place() { line.translationY = vv.top + vv.height * pct / 100f }
+        vv.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> line.post { place() } }
+        val bar = SeekBar(this).apply { max = 95; progress = pct }
+        bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(b: SeekBar?, p: Int, u: Boolean) { pct = p.coerceAtLeast(30); place() }
+            override fun onStartTrackingTouch(b: SeekBar?) {}
+            override fun onStopTrackingTouch(b: SeekBar?) {}
+        })
+        box.addView(frame, LinearLayout.LayoutParams(-1, 0, 1f))
+        box.addView(bar)
+        box.addView(btn("⏯ Lecture / Pause") { if (vv.isPlaying) vv.pause() else vv.start() })
+        box.addView(btn("✔ Confirmer la ligne") { sTop.progress = pct; drawPreview(); saveZone(); dlg.dismiss() })
+        dlg.setContentView(box)
+        vv.setOnPreparedListener { vv.seekTo(atMs); vv.start() }
+        vv.setVideoURI(uri!!)
+        dlg.show()
     }
 
     private fun translateAll(k1: String, k2: String, k3: String) {
