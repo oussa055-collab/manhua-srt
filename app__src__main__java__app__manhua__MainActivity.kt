@@ -124,6 +124,10 @@ class MainActivity : Activity() {
     private var savedTop = 80
     private var savedBot = 98
     private var savedStart = 0.0
+    private var savedEnd = 0.0
+    private val keep = ArrayList<Cue>()   // ancienne traduction hors de la plage retraduite
+    private lateinit var vbar: ProgressBar
+    private lateinit var vtxt: TextView
     @Volatile private var fellBack = false
     @Volatile private var failNotes = ""
     private val offlineKeys: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -208,11 +212,12 @@ class MainActivity : Activity() {
         col.addView(btn("1. Choisir la vidéo") {
             startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("video/*").addCategory(Intent.CATEGORY_OPENABLE), 1)
         })
+        col.addView(btn("Vidéos du dossier de sortie (sans les supprimées)") { if (!running) folderVideos() })
         img = ImageView(this).apply { adjustViewBounds = true }
         col.addView(img)
-        col.addView(TextView(this).apply { text = "Zone rouge = sous-titres incrustés (haut puis bas, en %)" })
+        col.addView(TextView(this).apply { text = "Ligne rouge = début des sous-titres (tout ce qui est dessous est lu)" })
         sTop = bar(95, 80); sBot = bar(100, 98)
-        col.addView(sTop); col.addView(sBot)
+        col.addView(sTop)
         key = EditText(this).apply {
             hint = "Clé Gemini (AQ… ou AIza…) ou Claude (sk-ant…)"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
@@ -248,35 +253,37 @@ class MainActivity : Activity() {
             text = "Traduire pendant l’analyse (plus rapide ; le fichier .srt se met à jour au fur et à mesure)"
             isChecked = getSharedPreferences("p", 0).getBoolean("pipe", true)
         }
-        col.addView(cbPipe)
+        cbPipe.isChecked = true
         cbFine = CheckBox(this).apply {
             text = "Haute précision du minutage (lecture beaucoup plus lente). Décochée : moyenne, rapide"
             isChecked = getSharedPreferences("p", 0).getBoolean("fine", false)
             setTextColor(cbPipe.currentTextColor)
         }
-        col.addView(cbFine)
+        cbFine.isChecked = false
         cbFlux = CheckBox(this).apply {
             text = "Lecture continue (ESSAI, sur vidéos courtes) : une seule passe, minutage précis"
             isChecked = getSharedPreferences("p", 0).getBoolean("flux", false)
             setTextColor(cbPipe.currentTextColor)
         }
-        col.addView(cbFlux)
+        cbFlux.isChecked = false
         cbNoTr = CheckBox(this).apply {
             text = "Analyser seulement (OCR + son sur toute la plage), sans traduction"
         }
-        col.addView(cbNoTr)
         col.addView(btn("Choisir le dossier de sortie (celui de la vidéo)") {
             startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 2)
         })
         treeTv = TextView(this).apply { text = treeLabel() }
         col.addView(treeTv)
-        goB = btn("2. Analyser et traduire") { start() }.also { it.isEnabled = false }
+        goB = btn("2. Traduire") { start() }.also { it.isEnabled = false }
         col.addView(goB)
         col.addView(btn("Arrêter (la progression est gardée)") { stop = true })
         ptxt = TextView(this).apply { setTextColor(0xFF1B7F3A.toInt()); textSize = 16f; setTypeface(null, Typeface.BOLD); setPadding(0, dp(12), 0, dp(2)); text = "Progression de la traduction : 0 %" }
         col.addView(ptxt)
         pbar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 1000; progress = 0 }
         col.addView(pbar, LinearLayout.LayoutParams(-1, dp(14)))
+        vtxt = TextView(this).apply { setTextColor(0xFF1B7F3A.toInt()); setTypeface(null, Typeface.BOLD); setPadding(0, dp(10), 0, dp(2)) }
+        vbar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 1000; progressTintList = android.content.res.ColorStateList.valueOf(0xFF1B7F3A.toInt()) }
+        col.addView(vtxt); col.addView(vbar, LinearLayout.LayoutParams(-1, dp(18)))
         panel = TextView(this).apply { setTextColor(0xFF555555.toInt()); textSize = 14f; setPadding(0, dp(10), 0, dp(10)) }
         col.addView(panel)
         col.addView(btn("Vérifier mes quotas (Gemini, Groq, OpenRouter)") { checkQuotas() })
@@ -285,31 +292,7 @@ class MainActivity : Activity() {
         col.addView(btn("Traduire un fichier .srt (chinois ou anglais → arabe)") { if (!running) pickSrt() })
         col.addView(btn("Mon glossaire (noms et termes)") { editGlossary() })
         col.addView(btn("Bibliothèque hors ligne (télécharger / mettre à jour)") { openLibrary() })
-        col.addView(btn("Retraduire avec le glossaire (garde l’analyse)") {
-            if (!running && uri != null) confirmDanger(
-                "Retraduire toute la vidéo ?",
-                "Les ${memo.size} traductions actuelles seront effacées (l’analyse est gardée). Une copie de secours est conservée : « Restaurer » les remet.",
-                null
-            ) {
-                backupState()
-                memo.clear(); offlineKeys.clear(); srcMap.clear(); retraSet.clear(); zhFix.clear(); saveState(); playB.isEnabled = false
-                st.text = "Traductions effacées. Appuie sur « 2 » pour retraduire avec ton glossaire."
-            }
-        })
-        col.addView(btn("Retraduire seulement la partie hors ligne") {
-            if (!running && uri != null) confirmDanger(
-                "Retraduire la partie hors ligne ?",
-                "${offlineKeys.size} lignes traduites hors ligne seront effacées pour être retraduites par tes serveurs. Les autres sont gardées.",
-                null
-            ) {
-                backupState()
-                val n = offlineKeys.size
-                retraSet.clear(); retraSet.addAll(offlineKeys)
-                offlineKeys.forEach { memo.remove(it); srcMap.remove(it) }; offlineKeys.clear(); saveState(); playB.isEnabled = false
-                st.text = "$n lignes hors ligne effacées. Appuie sur « 2 » pour les retraduire avec tes serveurs."
-                renderPanel()
-            }
-        })
+        col.addView(btn("🔁 Retraduire de « Début » à « Fin » (nouveau .srt)") { retranslate() })
         col.addView(btn("Restaurer la dernière progression effacée") {
             if (!running && uri != null) confirmDanger(
                 "Restaurer la sauvegarde ?",
@@ -325,7 +308,7 @@ class MainActivity : Activity() {
             ) {
                 backupState()
                 items.clear(); synchronized(wm) { wm.clear() }; wmFrames = 0; memo.clear(); offlineKeys.clear(); srcMap.clear(); retraSet.clear(); done = 0.0; cues = listOf()
-                asr.clear(); asrDone = 0.0; zhFix.clear()
+                asr.clear(); asrDone = 0.0; zhFix.clear(); keep.clear()
                 sf().delete()
                 playB.isEnabled = false
                 st.text = "Progression effacée. Une copie de secours existe : « Restaurer »."
@@ -393,7 +376,7 @@ class MainActivity : Activity() {
         try {
             b.copyTo(sf(), overwrite = true)
             loadState()
-            if (items.isNotEmpty()) { sTop.progress = savedTop; sBot.progress = savedBot; etFrom.setText(hms(savedStart)) }
+            if (items.isNotEmpty()) { sTop.progress = savedTop; sBot.progress = savedBot; etFrom.setText(hms(savedStart)); etTo.setText(if (savedEnd > 0) hms(savedEnd) else "0") }
             playB.isEnabled = cues.isNotEmpty() && cues.all { it.ar.isNotEmpty() }
             st.text = "Progression restaurée : analyse ${hms(done)}, ${memo.size} lignes traduites."
         } catch (e: Exception) { st.text = "Restauration impossible : ${e.message}" }
@@ -544,7 +527,7 @@ class MainActivity : Activity() {
                 r.release()
                 try { loadState() } catch (e: Exception) { items.clear(); memo.clear(); done = 0.0 }
                 runOnUiThread {
-                    if (items.isNotEmpty()) { sTop.progress = savedTop; sBot.progress = savedBot; etFrom.setText(hms(savedStart)) }
+                    if (items.isNotEmpty()) { sTop.progress = savedTop; sBot.progress = savedBot; etFrom.setText(hms(savedStart)); etTo.setText(if (savedEnd > 0) hms(savedEnd) else "0") }
                     else {
                         val z = getSharedPreferences("zones", 0).getString(zoneKey(), null)?.split(",")?.mapNotNull { it.toIntOrNull() }
                         if (z != null && z.size == 2) { sTop.progress = z[0]; sBot.progress = z[1] } else { sTop.progress = 80; sBot.progress = 98 }
@@ -567,7 +550,10 @@ class MainActivity : Activity() {
     private fun ui(s: String) { runOnUiThread { st.text = s } }
     private fun retr() = MediaMetadataRetriever().also { it.setDataSource(this, uri) }
     private fun hms(t: Double): String { val s = t.toLong(); return "%d:%02d:%02d".format(s / 3600, s % 3600 / 60, s % 60) }
-    private fun sf() = File(filesDir, "s${uri.toString().hashCode()}.json")
+    private fun ver() = getSharedPreferences("ver", 0).getInt("v" + uri.toString().hashCode(), 1)
+    private fun sfx() = if (srtMode || ver() < 2) "" else ver().toString()
+    private fun sf() = File(filesDir, "s${uri.toString().hashCode()}" + (if (ver() > 1) "_v${ver()}" else "") + ".json")
+    private fun allCues(): List<Cue> = if (srtMode || keep.isEmpty()) cues else (keep + cues).sortedBy { it.start }
 
     private fun drawPreview() {
         val p = preview ?: return
@@ -575,7 +561,7 @@ class MainActivity : Activity() {
         val pt = Paint().apply { color = Color.RED; style = Paint.Style.STROKE; strokeWidth = 4f }
         val top = s.height * sTop.progress / 100f
         val bot = maxOf(s.height * sBot.progress / 100f, top + 8f)
-        Canvas(s).drawRect(0f, top, s.width.toFloat(), bot, pt)
+        Canvas(s).drawLine(0f, top, s.width.toFloat(), top, pt)
         img.setImageBitmap(s)
     }
 
@@ -587,9 +573,10 @@ class MainActivity : Activity() {
             } catch (e: Exception) {}
             saveGl(); return
         }
-        val o = JSONObject().put("done", done).put("tp", savedTop).put("bt", savedBot).put("rs", savedStart).put("mk", mkDone)
+        val o = JSONObject().put("done", done).put("tp", savedTop).put("bt", savedBot).put("rs", savedStart).put("re", savedEnd).put("mk", mkDone)
         o.put("items", JSONArray().also { a -> items.forEach { a.put(JSONArray().put(it.first).put(it.second)) } })
         o.put("memo", JSONObject(memo.toMap())).put("g", JSONObject(glossary.toMap())).put("off", JSONArray(offlineKeys.toList())).put("src", JSONObject(srcMap.toMap())).put("ret", JSONArray(retraSet.toList()))
+        o.put("keep", JSONArray().also { a -> keep.forEach { a.put(JSONArray().put(it.start).put(it.end).put(it.zh).put(it.ar)) } })
         o.put("ad", asrDone).put("zf", JSONObject(zhFix.toMap()))
         o.put("wmf", wmFrames).put("wm", JSONArray().also { a -> synchronized(wm) { wm.forEach { w -> a.put(JSONArray().put(w.raw).put(w.text).put(w.cx.toDouble()).put(w.cy.toDouble()).put(w.n).put(w.from)) } } })
         o.put("asr", JSONArray().also { a -> synchronized(asr) { asr.forEach { sg -> a.put(JSONArray().put(sg.start).put(sg.end).put(sg.text)) } } })
@@ -599,7 +586,7 @@ class MainActivity : Activity() {
 
     private fun loadState() {
         items.clear(); memo.clear(); offlineKeys.clear(); srcMap.clear(); retraSet.clear(); done = 0.0; cues = listOf(); savedStart = 0.0; mkDone = false; mk = null
-        rEnd = 0.0; asr.clear(); asrDone = 0.0; zhFix.clear(); synchronized(wm) { wm.clear() }; wmFrames = 0
+        rEnd = 0.0; asr.clear(); asrDone = 0.0; zhFix.clear(); synchronized(wm) { wm.clear() }; wmFrames = 0; keep.clear(); savedEnd = 0.0
         val f = sf(); if (!f.exists()) return
         val o = JSONObject(f.readText())
         mkDone = o.optBoolean("mk"); done = o.optDouble("done", 0.0); savedTop = o.optInt("tp", 80); savedBot = o.optInt("bt", 98); savedStart = o.optDouble("rs", 0.0)
@@ -610,6 +597,8 @@ class MainActivity : Activity() {
         o.optJSONObject("src")?.let { s2 -> s2.keys().forEach { srcMap[it] = s2.getString(it) } }
         o.optJSONArray("ret")?.let { a -> for (i in 0 until a.length()) retraSet.add(a.getString(i)) }
         asrDone = o.optDouble("ad", 0.0)
+        savedEnd = o.optDouble("re", 0.0)
+        o.optJSONArray("keep")?.let { a -> for (i in 0 until a.length()) { val x = a.getJSONArray(i); keep.add(Cue(x.getDouble(0), x.getDouble(1), x.getString(2), x.getString(3))) } }
         wmFrames = o.optInt("wmf", 0)
         o.optJSONArray("wm")?.let { a -> synchronized(wm) { for (i in 0 until a.length()) { val x = a.getJSONArray(i); wm.add(Wm(x.getString(0), x.getString(1), x.getDouble(2).toFloat(), x.getDouble(3).toFloat(), x.getInt(4), x.getInt(5))) } } }
         o.optJSONObject("zf")?.let { z -> z.keys().forEach { zhFix[it] = z.getString(it) } }
@@ -1041,7 +1030,7 @@ class MainActivity : Activity() {
         val k2 = key2.text.toString().trim()
         val k3 = key3.text.toString().trim()
         getSharedPreferences("p", 0).edit().putString("k", k).putString("kg", k2).putString("ko", k3).apply(); k4 = key4.text.toString().trim(); getSharedPreferences("p", 0).edit().putString("k4", k4).apply()
-        val ct = sTop.progress; val cb = sBot.progress
+        val ct = sTop.progress; val cb = 100
         val full = durMs / 1000.0
         val rs = (parseTime(etFrom.text.toString(), full) ?: 0.0).coerceIn(0.0, full)
         val reRaw = parseTime(etTo.text.toString(), full) ?: 0.0
@@ -1057,10 +1046,10 @@ class MainActivity : Activity() {
         getSharedPreferences("p", 0).edit().putBoolean("pipe", cbPipe.isChecked).apply()
         getSharedPreferences("p", 0).edit().putBoolean("asr", useAsr).apply()
         if (savedStart != rs) { asr.clear(); asrDone = 0.0 }
-        if (savedTop != ct || savedBot != cb || savedStart != rs) { items.clear(); synchronized(wm) { wm.clear() }; wmFrames = 0; done = 0.0 }
+        if (savedTop != ct || savedStart != rs) { items.clear(); synchronized(wm) { wm.clear() }; wmFrames = 0; done = 0.0 }
         done = maxOf(done, rs)
         asrDone = maxOf(asrDone, rs)
-        savedTop = ct; savedBot = cb; savedStart = rs; rEnd = re
+        savedTop = ct; savedBot = cb; savedStart = rs; savedEnd = if (re >= full) 0.0 else re; rEnd = re
         saveZone()
         running = true; stop = false; goB.isEnabled = false; lastOk = false; phase = ""
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -1157,7 +1146,7 @@ class MainActivity : Activity() {
                     saveState()
                     val inTree = exportAll(false)
                     val w = if (inTree) "dans le dossier choisi" else "dans Téléchargements"
-                    ui("Analyse terminée ✓ ${cues.size} sous-titres chinois, SANS traduction. Fichiers $w : zh.$base.srt" + (if (useAsr && asr.isNotEmpty()) ", audio.$base.srt" else "") + ". Pour traduire : décoche « Analyser seulement » et relance avec le même début/fin (l’analyse est gardée).")
+                    ui("Analyse terminée ✓ ${cues.size} sous-titres chinois, SANS traduction. Fichiers $w : zh${sfx()}.$base.srt" + (if (useAsr && asr.isNotEmpty()) ", audio${sfx()}.$base.srt" else "") + ". Pour traduire : décoche « Analyser seulement » et relance avec le même début/fin (l’analyse est gardée).")
                     lastOk = true
                     return@Thread
                 }
@@ -1168,8 +1157,8 @@ class MainActivity : Activity() {
                 cues.forEach { it.ar = memo[it.zh] ?: "" }
                 saveState()
                 val inTree = exportAll()
-                val where = if (inTree) "dans le dossier choisi : ar.$base.srt (arabe), zh.$base.srt, bilingue.$base.srt" else "dans Téléchargements : ar.$base.srt, zh.$base.srt, bilingue.$base.srt"
-                val fixNote = if (useAsr) (" Audio : ${asr.size} phrases, ${cues.count { zhFix.containsKey(it.zh) }} lignes de chinois corrigées." + (if (asr.isNotEmpty()) " Fichier audio.$base.srt = audio brut." else "") + asrNote) else ""
+                val where = if (inTree) "dans le dossier choisi : ar${sfx()}.$base.srt (arabe), zh${sfx()}.$base.srt, bilingue${sfx()}.$base.srt" else "dans Téléchargements : ar${sfx()}.$base.srt, zh${sfx()}.$base.srt, bilingue${sfx()}.$base.srt"
+                val fixNote = if (useAsr) (" Audio : ${asr.size} phrases, ${cues.count { zhFix.containsKey(it.zh) }} lignes de chinois corrigées." + (if (asr.isNotEmpty()) " Fichier audio${sfx()}.$base.srt = audio brut." else "") + asrNote) else ""
                 val glNote = if (autoGlN > 0) " Glossaire : $autoGlN mots ajoutés automatiquement (à vérifier dans « Mon glossaire »)." else ""
                 val testNote = if (re < full) " Test terminé : vérifie avec « 3. Lire », puis mets Fin = 0 et relance pour toute la vidéo." else ""
                 ui("Terminé ✓ ${cues.size} sous-titres, $where.$testNote$fixNote$glNote" + if (fellBack) " Une partie a été traduite hors ligne. Serveurs en échec : " + failNotes.trim() + "." else "")
@@ -1343,11 +1332,14 @@ class MainActivity : Activity() {
         }
         val rest = StringBuilder("\n\nInternet : ").append(if (online()) "oui" else "non").append("\nAutres serveurs :\n")
         var known = 0
+        var actAt = -1
         for (n in names) {
             val cnt = cues.count { srcMap[it.zh] == codeOf(n) }
             known += cnt
-            if (n == activeName) continue
+            if (n == activeName && phase != "analyse") continue
+            if (n == activeName) rest.append("▶ ")
             val s = synchronized(pstate) { pstate[n] ?: "en attente" }
+            if (n == activeName) actAt = rest.length
             rest.append("• ").append(n).append(" — ").append(s).append(" — ").append(cnt).append(" lignes\n     ")
                 .append(quotaLine(n)).append("\n")
         }
@@ -1367,8 +1359,61 @@ class MainActivity : Activity() {
         val sp = SpannableStringBuilder(head.toString())
         sp.setSpan(ForegroundColorSpan(green), 0, sp.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         sp.setSpan(StyleSpan(Typeface.BOLD), 0, sp.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        val from = sp.length
         sp.append(rest.toString().trimEnd())
+        if (actAt >= 0) {
+            val end = rest.indexOf("\n• ", actAt + 1).let { if (it < 0) sp.length - from else it }
+            sp.setSpan(ForegroundColorSpan(green), from + actAt, from + end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            sp.setSpan(StyleSpan(Typeface.BOLD), from + actAt, from + end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        videoBar()
         panel.text = sp
+    }
+
+    private fun videoBar() {
+        val full = durMs / 1000.0
+        // traduit sans trou depuis le début : jusqu'à la 1re ligne non traduite
+        val miss = cues.firstOrNull { memo[it.zh] == null }
+        val pos = miss?.start ?: if (running) (cues.lastOrNull()?.end ?: savedStart) else maxOf(done, savedStart)
+        val got = if (cues.isEmpty()) 0.0 else (pos - savedStart).coerceAtLeast(0.0)
+        val pm = if (full <= 0) 0 else (got * 1000 / full).toInt().coerceIn(0, 1000)
+        vbar.progress = pm
+        vtxt.text = "Vidéo entière : ${pm / 10},${pm % 10} % traduit (${hms(got)} / ${hms(full)})"
+    }
+
+    private fun retranslate() {
+        if (running || uri == null) return
+        val full = durMs / 1000.0
+        val rs = parseTime(etFrom.text.toString(), full) ?: 0.0
+        val reRaw = parseTime(etTo.text.toString(), full) ?: 0.0
+        val re = if (reRaw <= 0.0 || reRaw > full) full else reRaw
+        if (rs < 0 || re <= rs) { st.text = "La fin doit être après le début."; return }
+        val next = ver() + 1
+        confirmDanger("Retraduire ${hms(rs)} → ${hms(re)} ?", "Rien n’est supprimé. Nouveau fichier : ar$next.$base.srt", null) {
+            val old = allCues().filter { it.end <= rs || it.start >= re }
+            old.forEach { if (it.ar.isEmpty()) it.ar = memo[it.zh] ?: "" }
+            saveState()
+            getSharedPreferences("ver", 0).edit().putInt("v" + uri.toString().hashCode(), next).apply()
+            loadState()
+            keep.addAll(old)
+            start()
+        }
+    }
+
+    private fun folderVideos() {
+        val tree = getSharedPreferences("p", 0).getString("tree", null)?.let { Uri.parse(it) }
+        if (tree == null) { st.text = "Choisis d’abord le dossier de sortie (celui des vidéos)."; return }
+        val names = ArrayList<String>(); val ids = ArrayList<String>()
+        try {
+            val kids = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+            contentResolver.query(kids, arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE), null, null, null)?.use {
+                while (it.moveToNext()) if (it.getString(2).startsWith("video/")) { ids.add(it.getString(0)); names.add(it.getString(1)) }
+            }
+        } catch (e: Exception) { st.text = "Dossier illisible : ${e.message}"; return }
+        if (names.isEmpty()) { st.text = "Aucune vidéo dans ce dossier."; return }
+        AlertDialog.Builder(this).setTitle("Choisir la vidéo").setItems(names.toTypedArray()) { _, i ->
+            onActivityResult(1, RESULT_OK, Intent().setData(DocumentsContract.buildDocumentUriUsingTree(tree, ids[i])))
+        }.show()
     }
 
     private fun translateAll(k1: String, k2: String, k3: String) {
@@ -2339,7 +2384,7 @@ class MainActivity : Activity() {
     }
 
     private fun srt(sel: (Cue) -> String) =
-        cues.withIndex().joinToString("\n") { (i, c) -> "${i + 1}\n${ts(c.start)} --> ${ts(c.end)}\n${sel(c)}\n" }
+        allCues().withIndex().joinToString("\n") { (i, c) -> "${i + 1}\n${ts(c.start)} --> ${ts(c.end)}\n${sel(c)}\n" }
 
     private fun putTree(tree: Uri, name: String, text: String) {
         val tid = DocumentsContract.getTreeDocumentId(tree)
@@ -2358,10 +2403,10 @@ class MainActivity : Activity() {
         val tree = getSharedPreferences("p", 0).getString("tree", null)?.let { Uri.parse(it) }
         if (tree != null) {
             try {
-                if (withAr) putTree(tree, "ar.$base.srt", srt { it.ar })
-                putTree(tree, "zh.$base.srt", srt { zhOf(it) })
-                if (withAr) putTree(tree, "bilingue.$base.srt", srt { zhOf(it) + "\n" + it.ar })
-                if (useAsr && asr.isNotEmpty()) putTree(tree, "audio.$base.srt", audioSrt())
+                if (withAr) putTree(tree, "ar${sfx()}.$base.srt", srt { it.ar })
+                putTree(tree, "zh${sfx()}.$base.srt", srt { zhOf(it) })
+                if (withAr) putTree(tree, "bilingue${sfx()}.$base.srt", srt { zhOf(it) + "\n" + it.ar })
+                if (useAsr && asr.isNotEmpty()) putTree(tree, "audio${sfx()}.$base.srt", audioSrt())
                 return true
             } catch (e: Exception) {}
         }
@@ -2379,10 +2424,10 @@ class MainActivity : Activity() {
             contentResolver.openOutputStream(u)!!.use { it.write(data) }
             pr.edit().putString(name, u.toString()).apply()
         }
-        if (withAr) put("ar.$base.srt", srt { it.ar })
-        put("zh.$base.srt", srt { zhOf(it) })
-        if (withAr) put("bilingue.$base.srt", srt { zhOf(it) + "\n" + it.ar })
-        if (useAsr && asr.isNotEmpty()) put("audio.$base.srt", audioSrt())
+        if (withAr) put("ar${sfx()}.$base.srt", srt { it.ar })
+        put("zh${sfx()}.$base.srt", srt { zhOf(it) })
+        if (withAr) put("bilingue${sfx()}.$base.srt", srt { zhOf(it) + "\n" + it.ar })
+        if (useAsr && asr.isNotEmpty()) put("audio${sfx()}.$base.srt", audioSrt())
         return false
     }
 
@@ -2392,11 +2437,12 @@ class MainActivity : Activity() {
         vv.setVideoURI(u)
         vv.setMediaController(MediaController(this).also { it.setAnchorView(vv) })
         vv.start()
+        val list = allCues()
         h.post(object : Runnable {
             override fun run() {
                 if (box.visibility != View.VISIBLE) return
                 val t = vv.currentPosition / 1000.0
-                val c = cues.firstOrNull { t >= it.start && t < it.end }
+                val c = list.firstOrNull { t >= it.start && t < it.end }
                 ov.text = when { c == null -> ""; mode == 0 -> c.ar; mode == 2 -> zhOf(c); else -> zhOf(c) + "\n" + c.ar }
                 ov.visibility = if (c == null) View.INVISIBLE else View.VISIBLE
                 h.postDelayed(this, 250)
