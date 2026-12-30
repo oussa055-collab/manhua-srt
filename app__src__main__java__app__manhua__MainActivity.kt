@@ -101,7 +101,8 @@ class KeepAliveService : Service() {
 }
 
 class MainActivity : Activity() {
-    private val STEP = 1.0
+    private val STEP = 0.5
+    @Volatile private var readMode = ""   // mode de lecture réellement utilisé
     private var uri: Uri? = null
     private var base = "video"
     private var durMs = 0L
@@ -208,7 +209,7 @@ class MainActivity : Activity() {
             })
         }
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(36), dp(16), dp(24)) }
-        col.addView(TextView(this).apply { text = "Manhua · sous-titres chinois → arabe"; textSize = 20f })
+        col.addView(TextView(this).apply { text = "Manhua · sous-titres chinois → arabe · v4"; textSize = 20f })
         col.addView(btn("1. Choisir la vidéo") {
             if (!running) browse()
         })
@@ -266,7 +267,7 @@ class MainActivity : Activity() {
             isChecked = getSharedPreferences("p", 0).getBoolean("flux", false)
             setTextColor(cbPipe.currentTextColor)
         }
-        cbFlux.isChecked = false
+        cbFlux.isChecked = true   // environ 10 images comparées par seconde : les phrases courtes ne sont plus sautées
         cbNoTr = CheckBox(this).apply {
             text = "Analyser seulement (OCR + son sur toute la plage), sans traduction"
         }
@@ -1097,12 +1098,14 @@ class MainActivity : Activity() {
                             }.also { it.start() }
                         }
                         if (System.currentTimeMillis() - ls > 20000) { saveState(); ls = System.currentTimeMillis(); notifyProgress("Analyse ${hms(t)} / ${hms(dur)}") }
-                        phaseInfo = "Analyse ${hms(t)} / ${hms(dur)} · ${items.size} changements" + pipeNote; phase = "analyse"
+                        phaseInfo = "Analyse ${hms(t)} / ${hms(dur)} · ${items.size} changements" + pipeNote + "\n" + readMode; phase = "analyse"
                         ui(phaseInfo); runOnUiThread { renderPanel() }
                     }
+                    readMode = "lecture normale : 2 images/s"
                     if (flux) {
+                        readMode = "lecture rapide : 10 images/s"
                         try { readStream(rec, ct, cb, dur) { tick(it) } }
-                        catch (e: Exception) { ui("Lecture continue impossible (${e.message}) : ancienne méthode.") }
+                        catch (e: Exception) { readMode = "lecture normale : 2 images/s (rapide impossible : ${e.message})" }
                         last = items.lastOrNull()?.second ?: ""
                         t = done
                     }
@@ -1110,7 +1113,7 @@ class MainActivity : Activity() {
                         val f = r.getFrameAtTime((t * 1_000_000).toLong(), MediaMetadataRetriever.OPTION_CLOSEST)
                         if (f != null) {
                             val b = cleanBand(f, ct, cb); val s = sig(b); val p = prev
-                            if (p == null || diff(p, s) > 6) {
+                            if (p == null || diff(p, s) > 3) {
                                 prev = s
                                 val txt = ocr(rec, b)
                                 if (norm(txt) != norm(last)) {
@@ -1151,7 +1154,7 @@ class MainActivity : Activity() {
                 val fixNote = if (useAsr) (" Audio : ${asr.size} phrases, ${cues.count { zhFix.containsKey(it.zh) }} lignes de chinois corrigées." + (if (asr.isNotEmpty()) " Fichier audio${sfx()}.$base.srt = audio brut." else "") + asrNote) else ""
                 val glNote = if (autoGlN > 0) " Glossaire : $autoGlN mots ajoutés automatiquement (à vérifier dans « Mon glossaire »)." else ""
                 val testNote = if (re < full) " Test terminé : vérifie avec « 3. Lire », puis mets Fin = 0 et relance pour toute la vidéo." else ""
-                ui("Terminé ✓ ${cues.size} sous-titres, $where.$testNote$fixNote$glNote" + if (fellBack) " Une partie a été traduite hors ligne. Serveurs en échec : " + failNotes.trim() + "." else "")
+                ui("Terminé ✓ ($readMode) ${cues.size} sous-titres, $where.$testNote$fixNote$glNote" + if (fellBack) " Une partie a été traduite hors ligne. Serveurs en échec : " + failNotes.trim() + "." else "")
                 lastOk = true
                 runOnUiThread { playB.isEnabled = true }
             } catch (e: Exception) {
