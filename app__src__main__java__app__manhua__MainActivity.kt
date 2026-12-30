@@ -209,7 +209,7 @@ class MainActivity : Activity() {
             })
         }
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(36), dp(16), dp(24)) }
-        col.addView(TextView(this).apply { text = "Manhua · sous-titres chinois → arabe · v4"; textSize = 20f })
+        col.addView(TextView(this).apply { text = "Manhua · sous-titres chinois → arabe · v5"; textSize = 20f })
         col.addView(btn("1. Choisir la vidéo") {
             if (!running) browse()
         })
@@ -570,7 +570,12 @@ class MainActivity : Activity() {
     private fun ver() = getSharedPreferences("ver", 0).getInt("v" + vkey().hashCode(), 1)
     private fun sfx() = if (srtMode || ver() < 2) "" else ver().toString()
     private fun sf() = File(filesDir, "s${vkey().hashCode()}" + (if (ver() > 1) "_v${ver()}" else "") + ".json")
-    private fun allCues(): List<Cue> = if (srtMode || keep.isEmpty()) cues else (keep + cues).sortedBy { it.start }
+    // l'ancienne traduction n'est gardée que là où la nouvelle lecture n'est pas passée (sinon chaque ligne sort deux fois)
+    private fun allCues(): List<Cue> {
+        if (srtMode || keep.isEmpty()) return cues
+        val hi = maxOf(done, cues.lastOrNull()?.end ?: 0.0)
+        return (keep.filter { it.end <= savedStart + 0.5 || it.start >= hi - 0.5 } + cues).sortedBy { it.start }
+    }
 
     private fun drawPreview() {
         val p = preview ?: return
