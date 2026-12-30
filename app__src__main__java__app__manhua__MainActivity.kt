@@ -688,33 +688,7 @@ class MainActivity : Activity() {
     }
 
     // Efface le filigrane ; garde les pixels très différents de sa couleur (sous-titre qui passe dessus)
-    private fun erase(b: Bitmap): Bitmap {
-        val m = mk ?: return b
-        if (b.width != mkW || b.height != mkH) return b
-        val w = mkW; val p = IntArray(w * mkH); b.getPixels(p, 0, w, 0, 0, w, mkH)
-        val del = BooleanArray(p.size) { m[it] && abs((Color.red(p[it]) + Color.green(p[it]) + Color.blue(p[it])) / 3 - mkGray[it]) <= 70 }
-        for (y in 0 until mkH) {
-            var x = 0
-            while (x < w) {
-                if (!del[y * w + x]) { x++; continue }
-                var e = x
-                while (e < w && del[y * w + e]) e++
-                val l = if (x > 0) p[y * w + x - 1] else if (e < w) p[y * w + e] else Color.BLACK
-                val rt = if (e < w) p[y * w + e] else l
-                for (i in x until e) {
-                    val q = (i - x + 1f) / (e - x + 1f)
-                    p[y * w + i] = Color.rgb(
-                        (Color.red(l) + (Color.red(rt) - Color.red(l)) * q).toInt(),
-                        (Color.green(l) + (Color.green(rt) - Color.green(l)) * q).toInt(),
-                        (Color.blue(l) + (Color.blue(rt) - Color.blue(l)) * q).toInt())
-                }
-                x = e
-            }
-        }
-        val out = Bitmap.createBitmap(w, mkH, Bitmap.Config.ARGB_8888)
-        out.setPixels(p, 0, w, 0, 0, w, mkH)
-        return out
-    }
+    private fun erase(b: Bitmap): Bitmap = b   // image jamais modifiée avant l’OCR
 
     private fun cleanBand(f: Bitmap, tp: Int, bt: Int): Bitmap {
         val b = band(f, tp, bt)
@@ -1077,7 +1051,7 @@ class MainActivity : Activity() {
                 val dur = re
                 if (!mkDone || done < dur) {
                     val mr = retr()
-                    learnMask(mr, ct, cb)
+                    mk = null   // filigrane : filtré sur le texte seulement
                     mr.release()
                     if (stop) { ui("Arrêté. Relance l’analyse pour reprendre."); return@Thread }
                     val pv = preview
@@ -1085,7 +1059,7 @@ class MainActivity : Activity() {
                         val shown = cleanBand(pv, ct, cb)
                         runOnUiThread { img.setImageBitmap(shown); android.widget.Toast.makeText(this, "Filigrane effacé : vérifie l’image", android.widget.Toast.LENGTH_LONG).show() }
                         if (!mkDone) { items.clear(); synchronized(wm) { wm.clear() }; wmFrames = 0; done = rs }   // relire sans le filigrane
-                    } else runOnUiThread { android.widget.Toast.makeText(this, "Aucun filigrane fixe trouvé", android.widget.Toast.LENGTH_LONG).show() }
+                    }
                     mkDone = true
                 }
                 if (done < dur) {
