@@ -218,6 +218,7 @@ class MainActivity : Activity() {
         sTop = bar(95, 80); sBot = bar(100, 98)
         col.addView(sTop)
         col.addView(btn("▶ Voir / ajuster la ligne rouge dans la vidéo") { if (!running && uri != null) linePreview(sTop.progress, 0) })
+        col.addView(btn("🔍 Test : ce que l’application lit à une minute donnée") { if (!running && uri != null) askTest() })
         key = EditText(this).apply {
             hint = "Clé Gemini (AQ… ou AIza…) ou Claude (sk-ant…)"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
@@ -269,6 +270,7 @@ class MainActivity : Activity() {
         cbNoTr = CheckBox(this).apply {
             text = "Analyser seulement (OCR + son sur toute la plage), sans traduction"
         }
+        col.addView(cbNoTr)
         col.addView(btn("Choisir le dossier de sortie (celui de la vidéo)") {
             startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 2)
         })
@@ -1412,6 +1414,88 @@ class MainActivity : Activity() {
             keep.addAll(old)
             start()
         }
+    }
+
+    private fun askTest() {
+        val e = EditText(this).apply { hint = "ex. 5:53" }
+        AlertDialog.Builder(this).setTitle("Tester à quel moment ?").setView(e)
+            .setPositiveButton("Tester") { _, _ ->
+                val t = parseTime(e.text.toString(), durMs / 1000.0)
+                if (t == null || t < 0 || t > durMs / 1000.0) st.text = "Temps non valide." else runTest(t)
+            }.show()
+    }
+
+    // image exacte reçue par l'OCR : lecture rapide (décodeur) et lecture normale
+    private fun runTest(at: Double) {
+        st.text = "Test en cours…"
+        val ct = sTop.progress
+        Thread {
+            val out = ArrayList<Pair<String, Bitmap?>>()
+            val rec = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+            fun read(title: String, b: Bitmap) {
+                val txt = Tasks.await(rec.process(InputImage.fromBitmap(b, 0))).text
+                out.add("$title (${b.width}×${b.height})\nLu : ${txt.ifEmpty { "RIEN" }}" to b)
+            }
+            try {
+                val ex = android.media.MediaExtractor()
+                var dec: android.media.MediaCodec? = null
+                try {
+                    ex.setDataSource(this, uri!!, null)
+                    val track = (0 until ex.trackCount).first { ex.getTrackFormat(it).getString(android.media.MediaFormat.KEY_MIME)!!.startsWith("video/") }
+                    val fmt = ex.getTrackFormat(track)
+                    ex.selectTrack(track)
+                    val t0 = maxOf(0L, ex.sampleTime) / 1e6
+                    fmt.setInteger(android.media.MediaFormat.KEY_COLOR_FORMAT, android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+                    val d = android.media.MediaCodec.createDecoderByType(fmt.getString(android.media.MediaFormat.KEY_MIME)!!)
+                    dec = d
+                    d.configure(fmt, null, null, 0); d.start()
+                    ex.seekTo(((at + t0) * 1e6).toLong(), android.media.MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                    val info = android.media.MediaCodec.BufferInfo()
+                    var found = false; var inEnd = false
+                    val limit = System.currentTimeMillis() + 30000
+                    while (!found && System.currentTimeMillis() < limit) {
+                        if (!inEnd) {
+                            val i = d.dequeueInputBuffer(5000)
+                            if (i >= 0) {
+                                val n = ex.readSampleData(d.getInputBuffer(i)!!, 0)
+                                if (n < 0) { d.queueInputBuffer(i, 0, 0, 0, android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM); inEnd = true }
+                                else { d.queueInputBuffer(i, 0, n, ex.sampleTime, 0); ex.advance() }
+                            }
+                        }
+                        val o = d.dequeueOutputBuffer(info, 5000)
+                        if (o < 0) continue
+                        if (info.size > 0 && info.presentationTimeUs / 1e6 - t0 >= at) {
+                            val im = d.getOutputImage(o)!!
+                            try {
+                                val raw = bandFromImage(im, ct, 100)
+                                read("1. Lecture rapide", raw)
+                                val c = erase(raw)
+                                if (c !== raw) read("2. Rapide après effacement du filigrane", c)
+                            } finally { im.close() }
+                            found = true
+                        }
+                        d.releaseOutputBuffer(o, false)
+                    }
+                } finally { try { dec?.stop() } catch (e: Exception) {}; dec?.release(); ex.release() }
+            } catch (e: Exception) { out.add("Lecture rapide impossible : $e" to null) }
+            try {
+                val r = retr()
+                val f = r.getFrameAtTime((at * 1_000_000).toLong(), MediaMetadataRetriever.OPTION_CLOSEST)!!
+                read("3. Lecture normale", band(f, ct, 100))
+                r.release()
+            } catch (e: Exception) { out.add("Lecture normale impossible : $e" to null) }
+            rec.close()
+            runOnUiThread {
+                if (isFinishing) return@runOnUiThread
+                st.text = "Test terminé."
+                val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(16, 16, 16, 16) }
+                for ((txt, b) in out) {
+                    box.addView(TextView(this).apply { text = txt; textSize = 16f })
+                    if (b != null) box.addView(ImageView(this).apply { adjustViewBounds = true; setImageBitmap(b) }, LinearLayout.LayoutParams(-1, -2))
+                }
+                AlertDialog.Builder(this).setTitle("Test à ${hms(at)}").setView(ScrollView(this).apply { addView(box) }).setPositiveButton("Fermer", null).show()
+            }
+        }.start()
     }
 
     private fun pickRoot() = startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 7)
