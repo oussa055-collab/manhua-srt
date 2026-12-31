@@ -296,6 +296,7 @@ class MainActivity : Activity() {
         col.addView(btn("Mon glossaire (noms et termes)") { editGlossary() })
         col.addView(btn("Bibliothèque hors ligne (télécharger / mettre à jour)") { openLibrary() })
         col.addView(btn("🔁 Retraduire de « Début » à « Fin » (nouveau .srt)") { retranslate() })
+        col.addView(btn("🛠 Réparer les répétitions (nouveau .srt)") { repair() })
         col.addView(btn("Retraduire avec le glossaire (garde l’analyse)") {
             if (!running && uri != null) confirmDanger(
                 "Retraduire toute la vidéo ?",
@@ -1008,7 +1009,107 @@ class MainActivity : Activity() {
                 out.add(Cue(s0, e0, zh)); votes = hashMapOf(zh to (e0 - s0))
             }
         }
+        return mergeFragments(out)
+    }
+
+    // Plus longue suite de caractères communs, dans l'ordre (pas forcément collés)
+    private fun common(a: String, b: String): Int {
+        var p = IntArray(b.length + 1)
+        for (ch in a) {
+            val c = IntArray(b.length + 1)
+            for (j in 1..b.length) c[j] = if (ch == b[j - 1]) p[j - 1] + 1 else maxOf(c[j - 1], p[j])
+            p = c
+        }
+        return p[b.length]
+    }
+
+    // Deux lectures (dont une très brève) du même sous-titre, avec des caractères faux ?
+    private fun garbled(x: Cue, y: Cue): Boolean {
+        if (minOf(x.end - x.start, y.end - y.start) >= 1.0) return false
+        val a = norm(x.zh); val b = norm(y.zh)
+        if (minOf(a.length, b.length) < 4) return false
+        val n = common(a, b); val r = n.toDouble() / maxOf(a.length, b.length)
+        return r >= 0.5 || (r >= 0.35 && n >= 3 && a[0] == b[0])
+    }
+
+    private fun mergeFragments(list: List<Cue>): List<Cue> {
+        val out = mutableListOf<Cue>()
+        val group = mutableListOf<Cue>()
+        fun flush() {
+            if (group.isEmpty()) return
+            // on garde la lecture la plus stable : longue et proche des autres
+            val best = group.maxByOrNull { g ->
+                group.sumOf { o -> (o.end - o.start) * common(norm(g.zh), norm(o.zh)) / maxOf(1, norm(g.zh).length, norm(o.zh).length) }
+            }!!
+            out.add(Cue(group.first().start, group.maxOf { it.end }, best.zh))
+            group.clear()
+        }
+        for (c in list) {
+            // deux lignes qui restent chacune à l'écran et qui diffèrent sont deux vrais sous-titres
+            val other = c.end - c.start >= 0.8 && group.any { it.end - it.start >= 0.8 && like(norm(it.zh), norm(c.zh)) < 0.7 }
+            if (group.isNotEmpty() && (other || !(c.start - group.last().end <= 0.35 && group.takeLast(2).any { garbled(it, c) }))) flush()
+            group.add(c)
+        }
+        flush()
+        // jamais deux sous-titres affichés en même temps
+        for (i in 0 until out.size - 1) if (out[i].end > out[i + 1].start) out[i].end = maxOf(out[i].start + 0.05, out[i + 1].start)
         return out
+    }
+
+    // ---- Contrôle après traduction : une phrase arabe recopiée sur deux sous-titres chinois différents ----
+    private val retried: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+    private fun copied(x: String, y: String): Boolean {
+        val a = norm(x); val b = norm(y)
+        val mn = minOf(a.length, b.length)
+        if (mn < 12) return false
+        var p = IntArray(b.length + 1); var best = 0
+        for (ch in a) {
+            val c = IntArray(b.length + 1)
+            for (j in 1..b.length) if (ch == b[j - 1]) { c[j] = p[j - 1] + 1; if (c[j] > best) best = c[j] }
+            p = c
+        }
+        return best >= mn * 0.75
+    }
+
+    // Efface les traductions recopiées pour les refaire (une seule fois par ligne)
+    private fun dropBad(): Boolean {
+        if (srtMode) return false
+        val bad = LinkedHashSet<String>()
+        val list = cues
+        for (i in list.indices) for (j in i + 1..minOf(i + 2, list.size - 1)) {
+            val x = list[i]; val y = list[j]
+            if (y.start - x.end > 10.0 || sameLine(x.zh, y.zh)) continue
+            val ax = memo[x.zh] ?: continue; val ay = memo[y.zh] ?: continue
+            if (copied(ax, ay)) { bad.add(x.zh); bad.add(y.zh) }
+        }
+        var n = 0
+        for (z in bad) {
+            if (userGl.containsKey(z) || !retried.add(z)) continue
+            memo.remove(z); srcMap.remove(z); offlineKeys.remove(z)
+            synchronized(phrases) { phrases.remove(norm(z)) }
+            n++
+        }
+        if (n > 0) ui("$n lignes répétées : nouvelle traduction…")
+        return n > 0
+    }
+
+    // Répare une vidéo déjà traduite, sans relire la vidéo ni supprimer les anciens fichiers
+    private fun repair() {
+        if (running || uri == null || srtMode) return
+        loadState()
+        if (items.isEmpty()) { st.text = "Aucune analyse gardée pour cette vidéo : lance d’abord « 2. Traduire »."; return }
+        val next = ver() + 1
+        confirmDanger("Réparer les répétitions ?", "Rien n’est supprimé. Nouveau fichier : ar$next.$base.srt", null) {
+            getSharedPreferences("ver", 0).edit().putInt("v" + vkey().hashCode(), next).apply()
+            saveState()
+            fun exact(t: Double) = String.format(java.util.Locale.US, "%d:%02d:%06.3f", (t / 3600).toInt(), (t % 3600 / 60).toInt(), t % 60)
+            sTop.progress = savedTop
+            etFrom.setText(exact(savedStart))
+            etTo.setText(if (savedEnd > 0) exact(savedEnd) else "0")
+            cbNoTr.isChecked = false
+            start()
+        }
     }
 
     // Cherche à ~0,1 s près l'instant où le sous-titre change (renvoie l'instant + STEP/2, format attendu par buildCues)
@@ -1066,13 +1167,13 @@ class MainActivity : Activity() {
         getSharedPreferences("p", 0).edit().putBoolean("fine", fine).apply()
         getSharedPreferences("p", 0).edit().putBoolean("pipe", cbPipe.isChecked).apply()
         getSharedPreferences("p", 0).edit().putBoolean("asr", useAsr).apply()
-        if (savedStart != rs) { asr.clear(); asrDone = 0.0 }
-        if (savedTop != ct || savedStart != rs) { items.clear(); synchronized(wm) { wm.clear() }; wmFrames = 0; done = 0.0 }
+        if (abs(savedStart - rs) > 0.01) { asr.clear(); asrDone = 0.0 }
+        if (savedTop != ct || abs(savedStart - rs) > 0.01) { items.clear(); synchronized(wm) { wm.clear() }; wmFrames = 0; done = 0.0 }
         done = maxOf(done, rs)
         asrDone = maxOf(asrDone, rs)
         savedTop = ct; savedBot = cb; savedStart = rs; savedEnd = if (re >= full) 0.0 else re; rEnd = re
         saveZone()
-        running = true; stop = false; goB.isEnabled = false; lastOk = false; phase = ""
+        running = true; stop = false; goB.isEnabled = false; lastOk = false; phase = ""; retried.clear()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         ensureChannel(this)
         startForegroundService(Intent(this, KeepAliveService::class.java))
@@ -1696,7 +1797,7 @@ class MainActivity : Activity() {
                 else if (curP != null) (avail.firstOrNull { chain.indexOf(it) < chain.indexOf(curP) && back.contains(it.name) } ?: curP)
                 else avail.firstOrNull()
             if (sel == null) {
-                val chunk = todo().take(150); if (chunk.isEmpty()) break
+                val chunk = todo().take(150); if (chunk.isEmpty()) { if (dropBad()) continue else break }
                 fellBack = true
                 if (!onl && !failNotes.contains("internet")) failNotes += "internet coupé "
                 ui(if (onl) "Serveurs en pause : traduction hors ligne d’un bloc de ${chunk.size} lignes…" else "Pas d’internet : traduction hors ligne…")
@@ -1706,7 +1807,7 @@ class MainActivity : Activity() {
             val prov: Prov = sel
             back.remove(prov.name)
             if (prov.name != cur) { cur = prov.name; ui("Serveur : " + prov.name) }
-            val b = todo().take(minOf(bsz[prov.name] ?: prov.batch, prov.batch)); if (b.isEmpty()) break
+            val b = todo().take(minOf(bsz[prov.name] ?: prov.batch, prov.batch)); if (b.isEmpty()) { if (dropBad()) continue else break }
             val i = cues.indexOf(b[0])
             val ctx = cues.subList(maxOf(0, i - 8), i).filter { memo[it.zh] != null }
             activeName = prov.name
@@ -1983,7 +2084,9 @@ class MainActivity : Activity() {
         p.append("Tu traduis les sous-titres d’un manhua raconté ($srcLang) en arabe standard moderne, naturel et fidèle. ")
         p.append("Garde la logique et la continuité du discours : résous les sujets et pronoms omis d’après le contexte, ")
         p.append("garde les mêmes termes et la même transcription des noms propres (glossaire), le même ton et le même registre. ")
-        p.append("Ne résume pas, ne commente pas.\n\nGlossaire à respecter exactement : ").append(JSONObject(rel.toMap())).append("\n\n")
+        p.append("Ne résume pas, ne commente pas. ")
+        p.append("RÈGLE STRICTE : chaque numéro traduit UNIQUEMENT le chinois de sa propre ligne. Une phrase coupée sur plusieurs lignes reste coupée de la même façon en arabe : chaque ligne ne reçoit que son morceau. ")
+        p.append("N’avance jamais le texte d’une ligne suivante, ne répète jamais le texte d’une ligne précédente.\n\nGlossaire à respecter exactement : ").append(JSONObject(rel.toMap())).append("\n\n")
         if (ctx.isNotEmpty()) {
             p.append("Contexte déjà traduit (ne pas retraduire) :\n")
             ctx.forEach { p.append(zhOf(it)).append(" => ").append(memo[it.zh]).append("\n") }
@@ -1996,7 +2099,7 @@ class MainActivity : Activity() {
         if (withAudio) {
             p.append("Transcription AUDIO automatique de certaines lignes (mêmes numéros) : ").append(hints).append("\n")
             p.append("Le texte à l’écran (OCR) peut contenir des caractères faux (formes proches). L’audio vient d’une reconnaissance vocale sans ponctuation : il peut contenir des mots faux (même prononciation) ou des paroles absentes de l’écran. ")
-            p.append("Compare : si l’OCR est incohérent ou douteux et que l’audio donne une phrase plausible de prononciation ou de sens proche, corrige le chinois ; sinon garde l’OCR tel quel. N’invente rien. Traduis la version corrigée.\n\n")
+            p.append("Compare : si l’OCR est incohérent ou douteux et que l’audio donne une phrase plausible de prononciation ou de sens proche, corrige le chinois ; sinon garde l’OCR tel quel. N’invente rien. L’audio déborde souvent sur les lignes voisines : ne recopie jamais dans une ligne les mots d’une autre. Traduis la version corrigée.\n\n")
         }
         p.append("Réponds uniquement par un objet JSON {\"t\":{\"1\":\"traduction arabe de la ligne 1\",\"2\":\"...\"},\"g\":{\"nom chinois\":\"nom arabe\"}} ; ")
         p.append("t contient exactement une entrée par numéro, avec les mêmes numéros (${b.size} lignes). ")
@@ -2570,7 +2673,10 @@ class MainActivity : Activity() {
     }
 
     private fun srt(sel: (Cue) -> String) =
-        allCues().withIndex().joinToString("\n") { (i, c) -> "${i + 1}\n${ts(c.start)} --> ${ts(c.end)}\n${sel(c)}\n" }
+        allCues().let { l -> l.withIndex().joinToString("\n") { (i, c) ->
+            val end = if (!srtMode && i + 1 < l.size) minOf(c.end, maxOf(c.start + 0.05, l[i + 1].start)) else c.end
+            "${i + 1}\n${ts(c.start)} --> ${ts(end)}\n${sel(c)}\n"
+        } }
 
     private fun putTree(tree: Uri, name: String, text: String) {
         val tid = DocumentsContract.getTreeDocumentId(tree)
