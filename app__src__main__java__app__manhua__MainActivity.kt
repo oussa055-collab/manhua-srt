@@ -2454,7 +2454,7 @@ class MainActivity : Activity() {
     private fun editHit(h: Hit) {
         val ez = EditText(this).apply { setText(h.zh); hint = "Chinois" }
         val ea = EditText(this).apply { setText(h.ar); hint = "Arabe" }
-        val box2 = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), 0, dp(16), 0); addView(ez); addView(ea) }
+        val box2 = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; val pad = (16 * resources.displayMetrics.density).toInt(); setPadding(pad, 0, pad, 0); addView(ez); addView(ea) }
         AlertDialog.Builder(this).setTitle("Modifier").setView(box2)
             .setPositiveButton("Enregistrer") { _, _ ->
                 val z = ez.text.toString().trim(); val a = ea.text.toString().trim()
