@@ -209,7 +209,7 @@ class MainActivity : Activity() {
             })
         }
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(36), dp(16), dp(24)) }
-        col.addView(TextView(this).apply { text = "Manhua · sous-titres chinois → arabe · v5"; textSize = 20f })
+        col.addView(TextView(this).apply { text = "Manhua · sous-titres chinois → arabe · v6"; textSize = 20f })
         col.addView(btn("1. Choisir la vidéo") {
             if (!running) browse()
         })
@@ -296,6 +296,31 @@ class MainActivity : Activity() {
         col.addView(btn("Mon glossaire (noms et termes)") { editGlossary() })
         col.addView(btn("Bibliothèque hors ligne (télécharger / mettre à jour)") { openLibrary() })
         col.addView(btn("🔁 Retraduire de « Début » à « Fin » (nouveau .srt)") { retranslate() })
+        col.addView(btn("Retraduire avec le glossaire (garde l’analyse)") {
+            if (!running && uri != null) confirmDanger(
+                "Retraduire toute la vidéo ?",
+                "Les ${memo.size} traductions actuelles seront effacées (l’analyse est gardée). Une copie de secours est conservée : « Restaurer » les remet.",
+                null
+            ) {
+                backupState()
+                memo.clear(); offlineKeys.clear(); srcMap.clear(); retraSet.clear(); zhFix.clear(); saveState(); playB.isEnabled = false
+                st.text = "Traductions effacées. Appuie sur « 2 » pour retraduire avec ton glossaire."
+            }
+        })
+        col.addView(btn("Retraduire seulement la partie hors ligne") {
+            if (!running && uri != null) confirmDanger(
+                "Retraduire la partie hors ligne ?",
+                "${offlineKeys.size} lignes traduites hors ligne seront effacées pour être retraduites par tes serveurs. Les autres sont gardées.",
+                null
+            ) {
+                backupState()
+                val n = offlineKeys.size
+                retraSet.clear(); retraSet.addAll(offlineKeys)
+                offlineKeys.forEach { memo.remove(it); srcMap.remove(it) }; offlineKeys.clear(); saveState(); playB.isEnabled = false
+                st.text = "$n lignes hors ligne effacées. Appuie sur « 2 » pour les retraduire avec tes serveurs."
+                renderPanel()
+            }
+        })
         col.addView(btn("Restaurer la dernière progression effacée") {
             if (!running && uri != null) confirmDanger(
                 "Restaurer la sauvegarde ?",
