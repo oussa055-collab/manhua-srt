@@ -120,6 +120,7 @@ class MainActivity : Activity() {
     private lateinit var addZh: EditText
     private lateinit var addAr: EditText
     private val userGl = LinkedHashMap<String, String>()
+    private val banned: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     private var cues = listOf<Cue>()
     private var done = 0.0
     private var savedTop = 80
@@ -296,7 +297,7 @@ class MainActivity : Activity() {
         col.addView(btn("Mon glossaire (noms et termes)") { editGlossary() })
         col.addView(btn("Bibliothèque hors ligne (télécharger / mettre à jour)") { openLibrary() })
         col.addView(btn("🔁 Retraduire de « Début » à « Fin » (nouveau .srt)") { retranslate() })
-        col.addView(btn("🛠 Réparer les répétitions (nouveau .srt)") { repair() })
+        col.addView(btn("🛠 Réparer les traductions (nouveau .srt)") { repair() })
         col.addView(btn("Retraduire avec le glossaire (garde l’analyse)") {
             if (!running && uri != null) confirmDanger(
                 "Retraduire toute la vidéo ?",
@@ -381,6 +382,11 @@ class MainActivity : Activity() {
                 addView(btn("Mots de la vidéo") { openDetected() }, LinearLayout.LayoutParams(0, -2, 1f))
                 addView(btn("Importer phrases") { pickPhrases() }, LinearLayout.LayoutParams(0, -2, 1f))
             })
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                addView(btn("🧹 Nettoyer") { cleanGlossary() }, LinearLayout.LayoutParams(0, -2, 1f))
+                addView(btn("Annuler le nettoyage") { undoClean() }, LinearLayout.LayoutParams(0, -2, 1f))
+            })
             addView(ScrollView(this@MainActivity).apply { addView(gedit) }, LinearLayout.LayoutParams(-1, 0, 1f))
         }
         setContentView(FrameLayout(this).apply {
@@ -428,6 +434,7 @@ class MainActivity : Activity() {
             val f = File(filesDir, "glossaire.json"); if (!f.exists()) return
             val o = JSONObject(f.readText())
             o.optJSONObject("user")?.let { m -> m.keys().forEach { userGl[it] = m.getString(it) } }
+            o.optJSONArray("removed")?.let { r -> for (i in 0 until r.length()) banned.add(r.getString(i)) }
             o.optJSONObject("learned")?.let { m -> m.keys().forEach { glossary[it] = m.getString(it) } }
         } catch (e: Exception) {}
     }
@@ -436,7 +443,7 @@ class MainActivity : Activity() {
         savePhrases()
         return try {
             File(filesDir, "glossaire.json").writeText(
-                JSONObject().put("user", JSONObject(userGl.toMap())).put("learned", JSONObject(glossary.toMap())).toString())
+                JSONObject().put("user", JSONObject(userGl.toMap())).put("learned", JSONObject(glossary.toMap())).put("removed", JSONArray(banned.toList())).toString())
             true
         } catch (e: Exception) { false }
     }
@@ -482,7 +489,7 @@ class MainActivity : Activity() {
     private fun offlineLine(tr: Translator, zh: String): String {
         userGl[zh]?.let { return it }
         if (!srcIsEn) synchronized(phrases) { phrases[norm(zh)] }?.let { return it }
-        val terms = (userGl.keys + glossary.keys).filter { it.length >= 2 && zh.contains(it) }.sortedByDescending { it.length }
+        val terms = (userGl.keys + glossary.keys).filter { isTerm(it) && zh.contains(it) }.sortedByDescending { it.length }
         if (terms.isEmpty()) return Tasks.await(tr.translate(zh))
         var parts = listOf(false to zh)
         for (t in terms) {
@@ -878,7 +885,7 @@ class MainActivity : Activity() {
         val hit = HashSet<Wm>()
         synchronized(wm) {
             for (ln in r.textBlocks.flatMap { it.lines }) {
-                val raw = clean(ln.text)
+                val raw = noStray(clean(ln.text))
                 val nt = norm(raw)
                 if (hasZh(raw) && nt.isNotEmpty()) {
                     val bb = ln.boundingBox
@@ -1041,7 +1048,7 @@ class MainActivity : Activity() {
             val best = group.maxByOrNull { g ->
                 group.sumOf { o -> (o.end - o.start) * common(norm(g.zh), norm(o.zh)) / maxOf(1, norm(g.zh).length, norm(o.zh).length) }
             }!!
-            out.add(Cue(group.first().start, group.maxOf { it.end }, best.zh))
+            out.add(Cue(group.first().start, group.maxOf { it.end }, noStray(best.zh)))
             group.clear()
         }
         for (c in list) {
@@ -1083,6 +1090,7 @@ class MainActivity : Activity() {
             val ax = memo[x.zh] ?: continue; val ay = memo[y.zh] ?: continue
             if (copied(ax, ay)) { bad.add(x.zh); bad.add(y.zh) }
         }
+        for (c in list) memo[c.zh]?.let { if (badAr(it)) bad.add(c.zh) }
         var n = 0
         for (z in bad) {
             if (userGl.containsKey(z) || !retried.add(z)) continue
@@ -1090,7 +1098,7 @@ class MainActivity : Activity() {
             synchronized(phrases) { phrases.remove(norm(z)) }
             n++
         }
-        if (n > 0) ui("$n lignes répétées : nouvelle traduction…")
+        if (n > 0) ui("$n lignes à corriger : nouvelle traduction…")
         return n > 0
     }
 
@@ -1100,7 +1108,7 @@ class MainActivity : Activity() {
         loadState()
         if (items.isEmpty()) { st.text = "Aucune analyse gardée pour cette vidéo : lance d’abord « 2. Traduire »."; return }
         val next = ver() + 1
-        confirmDanger("Réparer les répétitions ?", "Rien n’est supprimé. Nouveau fichier : ar$next.$base.srt", null) {
+        confirmDanger("Réparer les traductions ?", "Rien n’est supprimé. Nouveau fichier : ar$next.$base.srt", null) {
             getSharedPreferences("ver", 0).edit().putInt("v" + vkey().hashCode(), next).apply()
             saveState()
             fun exact(t: Double) = String.format(java.util.Locale.US, "%d:%02d:%06.3f", (t / 3600).toInt(), (t % 3600 / 60).toInt(), t % 60)
@@ -1173,7 +1181,7 @@ class MainActivity : Activity() {
         asrDone = maxOf(asrDone, rs)
         savedTop = ct; savedBot = cb; savedStart = rs; savedEnd = if (re >= full) 0.0 else re; rEnd = re
         saveZone()
-        running = true; stop = false; goB.isEnabled = false; lastOk = false; phase = ""; retried.clear()
+        running = true; stop = false; goB.isEnabled = false; lastOk = false; phase = ""; retried.clear(); rejects.clear()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         ensureChannel(this)
         startForegroundService(Intent(this, KeepAliveService::class.java))
@@ -1383,7 +1391,7 @@ class MainActivity : Activity() {
         for (c in list) {
             if (stop) return
             if (memo[c.zh] != null) continue
-            memo[c.zh] = offlineLine(tr, c.zh); offlineKeys.add(c.zh); srcMap[c.zh] = "H"
+            memo[c.zh] = offlineLine(tr, c.zh).let { if (badAr(it)) cleanAr(it) else it }; offlineKeys.add(c.zh); srcMap[c.zh] = "H"
             offDone++
             if (++n % 25 == 0) {
                 ui("Traduction hors ligne : $offDone"); notifyProgress("Traduction hors ligne : $offDone"); saveState()
@@ -1815,12 +1823,17 @@ class MainActivity : Activity() {
             try {
                 val res = prov.call(ctx, b)
                 val fx = lastFix
-                var got = 0
+                var got = 0; var refused = 0
                 b.forEachIndexed { j, c ->
-                    val r = if (j < res.size) res[j] else ""
+                    var r = if (j < res.size) res[j] else ""
+                    if (r.isNotBlank() && badAr(r)) {
+                        val times = (rejects[c.zh] ?: 0) + 1; rejects[c.zh] = times
+                        if (times <= 2) { refused++; return@forEachIndexed }
+                        r = cleanAr(r)
+                    }
                     if (r.isNotBlank()) { memo[c.zh] = r; offlineKeys.remove(c.zh); srcMap[c.zh] = codeOf(prov.name); got++; learnPhrase(c.zh, r); fx[j]?.let { z -> if (okFix(c.zh, z)) zhFix[c.zh] = z } }
                 }
-                if (got == 0) throw Exception("aucune ligne exploitable dans la réponse")
+                if (got == 0 && refused == 0) throw Exception("aucune ligne exploitable dans la réponse")
                 if (got < b.size) bsz[prov.name] = maxOf(5, (bsz[prov.name] ?: prov.batch) * 2 / 3)
                 synchronized(perr) { perr.remove(prov.name) }
                 pf[prov.name] = 0
@@ -2078,14 +2091,15 @@ class MainActivity : Activity() {
     private fun prompt(ctx: List<Cue>, b: List<Cue>): String {
         val src = (ctx.map { it.zh } + b.map { it.zh }).joinToString("\n")
         val rel = LinkedHashMap<String, String>()
-        for ((k, v) in glossary) if (src.contains(k)) rel[k] = v
-        for ((k, v) in userGl) if (src.contains(k)) rel[k] = v
+        for ((k, v) in glossary) if (isTerm(k) && src.contains(k)) rel[k] = v
+        for ((k, v) in userGl) if (isTerm(k) && src.contains(k)) rel[k] = v
         val p = StringBuilder()
         p.append("Tu traduis les sous-titres d’un manhua raconté ($srcLang) en arabe standard moderne, naturel et fidèle. ")
         p.append("Garde la logique et la continuité du discours : résous les sujets et pronoms omis d’après le contexte, ")
         p.append("garde les mêmes termes et la même transcription des noms propres (glossaire), le même ton et le même registre. ")
         p.append("Ne résume pas, ne commente pas. ")
         p.append("RÈGLE STRICTE : chaque numéro traduit UNIQUEMENT le chinois de sa propre ligne. Une phrase coupée sur plusieurs lignes reste coupée de la même façon en arabe : chaque ligne ne reçoit que son morceau. ")
+        p.append("Le chinois vient d’une lecture d’image : une lettre latine isolée ou un caractère absurde est une erreur de lecture, ce n’est PAS un nom. Devine le bon mot d’après la phrase et n’écris jamais cette lettre en arabe. ")
         p.append("N’avance jamais le texte d’une ligne suivante, ne répète jamais le texte d’une ligne précédente.\n\nGlossaire à respecter exactement : ").append(JSONObject(rel.toMap())).append("\n\n")
         if (ctx.isNotEmpty()) {
             p.append("Contexte déjà traduit (ne pas retraduire) :\n")
@@ -2111,12 +2125,16 @@ class MainActivity : Activity() {
 
     private fun unesc(s: String): String = try { JSONArray("[\"" + s + "\"]").getString(0) } catch (e: Exception) { s }
 
+    private val strayLetter = Regex("(?<![A-Za-z])[A-Za-z](?![A-Za-z级級阶階品区區组組型])")
+
+    private fun noStray(s: String) = if (hasZh(s)) clean(s.replace(strayLetter, " ")) else s
+
     private fun clean(s: String) = s.replace(Regex("[\\p{Cc}\\p{Cf}\\uFFFD]"), " ").replace(Regex("\\s+"), " ").trim()
 
     private fun addTerm(k: String, v: String) {
         val kk = k.trim(); val vv = v.trim()
         if (kk.isEmpty() || vv.isEmpty() || kk == vv || kk.all { it.isDigit() }) return
-        if (!glossary.containsKey(kk) && !userGl.containsKey(kk)) glossary[kk] = vv
+        if (isTerm(kk) && !banned.contains(kk) && !glossary.containsKey(kk) && !userGl.containsKey(kk)) glossary[kk] = vv
     }
 
     private fun parse(raw: String, n: Int): List<String> {
@@ -2349,25 +2367,127 @@ class MainActivity : Activity() {
         }.start()
     }
 
+    // ---------- glossaire propre : noms et termes seulement ----------
+    private val commonWords = ("时候 什么 怎么 现在 如果 但是 因为 所以 可以 已经 知道 起来 出来 进来 一下 一个 这个 那个 这是 今天 自己 大家 " +
+        "还是 只要 就是 不是 没有 不能 必须 应该 然后 只是 虽然 难道 原来 居然 果然 当然").split(" ").toSet()
+
+    private fun isTerm(k: String): Boolean {
+        val t = norm(k)
+        return t.length in 2..6 && t !in commonWords && !t.startsWith("这") && !t.startsWith("那") && t.none { it in "我你他她它吗呢吧啊啦的了" }
+    }
+
+    private fun glBackup() = File(filesDir, "glossaire_avant_nettoyage.json")
+
+    private fun cleanGlossary() {
+        saveGlossary(false)
+        val bad = (userGl.keys + glossary.keys).distinct().filter { !isTerm(it) }
+        if (bad.isEmpty()) { Toast.makeText(this, "Rien à nettoyer.", Toast.LENGTH_SHORT).show(); return }
+        val rows = bad.map { it + " = " + (userGl[it] ?: glossary[it]) }.toTypedArray()
+        val on = BooleanArray(bad.size) { true }
+        AlertDialog.Builder(this).setTitle("${bad.size} à supprimer (décoche ce que tu gardes)")
+            .setMultiChoiceItems(rows, on) { _, i, c -> on[i] = c }
+            .setPositiveButton("Supprimer les cochés") { _, _ ->
+                try {
+                    File(filesDir, "glossaire.json").copyTo(glBackup(), overwrite = true)
+                    var n = 0
+                    bad.forEachIndexed { i, k -> if (on[i]) { userGl.remove(k); glossary.remove(k); banned.add(k); n++ } }
+                    saveGl(); editGlossary()
+                    Toast.makeText(this, "$n entrées supprimées. Copie de secours gardée.", Toast.LENGTH_LONG).show()
+                } catch (e: Exception) { Toast.makeText(this, "Copie de secours impossible : rien n’a été supprimé.", Toast.LENGTH_LONG).show() }
+            }
+            .setNegativeButton("Annuler", null).show()
+    }
+
+    private fun undoClean() {
+        if (!glBackup().exists()) { Toast.makeText(this, "Aucun nettoyage à annuler.", Toast.LENGTH_SHORT).show(); return }
+        confirmDanger("Revenir au glossaire d’avant ?", "Les changements faits depuis le nettoyage seront perdus.", null) {
+            glBackup().copyTo(File(filesDir, "glossaire.json"), overwrite = true)
+            userGl.clear(); glossary.clear(); banned.clear(); loadGl(); editGlossary()
+        }
+    }
+
+    // ---- Traductions inutilisables : chinois resté, ou mots isolés entre « » ----
+    private val rejects = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    private val zhChar = Regex("[\\u4e00-\\u9fff]")
+    private val quoted = Regex("«[^«»]*»")
+
+    private fun badAr(ar: String): Boolean =
+        zhChar.containsMatchIn(ar) || (quoted.findAll(ar).count() >= 2 && quoted.replace(ar, "").none { it.isLetter() })
+
+    // dernier recours, pour qu’une ligne ne bloque jamais la traduction
+    private fun cleanAr(ar: String): String =
+        clean(ar.replace(zhChar, " ").replace("«", " ").replace("»", " ")).ifEmpty { "…" }
+
     // ---------- recherche dans le glossaire ----------
+    private data class Hit(val zh: String, val ar: String, val phrase: Boolean)
+
+    // recherche arabe tolérante : sans voyelles, أإآ = ا, ى = ي, ة = ه
+    private fun searchKey(t: String) = t.lowercase()
+        .replace(Regex("[\\u064B-\\u065F\\u0670\\u0640]"), "")
+        .replace(Regex("[أإآ]"), "ا").replace('ى', 'ي').replace('ة', 'ه').trim()
+
+    private val termLine = Regex("\\s*(.+?)\\s*(?:=|＝|→|->|：|:|\\t)\\s*(.+)")
+
     private fun searchGlossary() {
         val q = addZh.text.toString().trim().ifEmpty { addAr.text.toString().trim() }
-        if (q.isEmpty()) { Toast.makeText(this, "Écris le mot à chercher dans l’une des deux cases.", Toast.LENGTH_SHORT).show(); return }
-        val sep = Regex("\\s*(.+?)\\s*(?:=|＝|→|->|：|:|\\t)\\s*(.+)")
-        val exact = mutableListOf<String>(); val near = mutableListOf<String>()
+        val k = searchKey(q)
+        if (k.isEmpty()) { Toast.makeText(this, "Écris le mot à chercher (arabe ou chinois) dans l’une des deux cases.", Toast.LENGTH_SHORT).show(); return }
+        val hits = mutableListOf<Hit>()
         for (l in gedit.text.toString().lines()) {
-            val m = sep.matchEntire(l.trim()) ?: continue
-            val k = m.groupValues[1].trim(); val v = m.groupValues[2].trim()
-            if (k == q || v == q) exact.add(k + " = " + v)
-            else if (k.contains(q, true) || v.contains(q, true) || (k.length >= 2 && q.contains(k))) near.add(k + " = " + v)
+            val m = termLine.matchEntire(l.trim()) ?: continue
+            val z = m.groupValues[1].trim(); val a = m.groupValues[2].trim()
+            if (searchKey(z).contains(k) || searchKey(a).contains(k) || (z.length >= 2 && q.contains(z))) hits.add(Hit(z, a, false))
         }
-        val ph = synchronized(phrases) { phrases[norm(q)] }
-        val msg = StringBuilder()
-        if (exact.isNotEmpty()) msg.append("✓ Ce mot existe dans le glossaire :\n").append(exact.take(10).joinToString("\n"))
-        else msg.append("✗ Ce mot n’existe pas tel quel dans le glossaire.")
-        if (near.isNotEmpty()) msg.append("\n\nTermes proches (").append(near.size).append(") :\n").append(near.take(15).joinToString("\n"))
-        if (ph != null) msg.append("\n\nMémoire de phrases : ").append(q).append(" = ").append(ph)
-        AlertDialog.Builder(this).setTitle("Recherche : " + q).setMessage(msg.toString()).setPositiveButton("OK", null).show()
+        synchronized(phrases) {
+            phrases.entries.asSequence()
+                .filter { searchKey(it.key).contains(k) || searchKey(it.value).contains(k) }
+                .take(100).forEach { hits.add(Hit(it.key, it.value, true)) }
+        }
+        if (hits.isEmpty()) { AlertDialog.Builder(this).setTitle("Recherche : $q").setMessage("✗ Rien trouvé.").setPositiveButton("OK", null).show(); return }
+        hits.sortBy { if (searchKey(it.zh) == k || searchKey(it.ar) == k) 0 else 1 }
+        val rows = hits.map { (if (it.phrase) "[phrase] " else "") + it.zh + " = " + it.ar }.toTypedArray()
+        AlertDialog.Builder(this).setTitle("${hits.size} résultat(s) : touche pour modifier")
+            .setItems(rows) { _, i -> editHit(hits[i]) }
+            .setNegativeButton("Fermer", null).show()
+    }
+
+    private fun editHit(h: Hit) {
+        val ez = EditText(this).apply { setText(h.zh); hint = "Chinois" }
+        val ea = EditText(this).apply { setText(h.ar); hint = "Arabe" }
+        val box2 = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), 0, dp(16), 0); addView(ez); addView(ea) }
+        AlertDialog.Builder(this).setTitle("Modifier").setView(box2)
+            .setPositiveButton("Enregistrer") { _, _ ->
+                val z = ez.text.toString().trim(); val a = ea.text.toString().trim()
+                if (z.isEmpty() || a.isEmpty()) Toast.makeText(this, "Les deux cases doivent être remplies : rien n’a changé.", Toast.LENGTH_LONG).show()
+                else changeHit(h, z, a)
+            }
+            .setNeutralButton("Supprimer") { _, _ ->
+                confirmDanger("Supprimer ?", h.zh + " = " + h.ar, null) { changeHit(h, null, null) }
+            }
+            .setNegativeButton("Annuler", null).show()
+    }
+
+    // z == null : suppression
+    private fun changeHit(h: Hit, z: String?, a: String?) {
+        if (h.phrase) {
+            synchronized(phrases) {
+                phrases.remove(h.zh)
+                if (z != null && a != null) phrases[norm(z)] = a
+                phDirty = true
+            }
+            savePhrases()
+        } else {
+            val lines = gedit.text.toString().lines().toMutableList()
+            val at = lines.indexOfFirst { termLine.matchEntire(it.trim())?.groupValues?.get(1)?.trim() == h.zh }
+            if (at < 0) return
+            lines.removeAll { termLine.matchEntire(it.trim())?.groupValues?.get(1)?.trim().let { key -> key == h.zh || key == z } }
+            if (z != null) { lines.add(minOf(at, lines.size), "$z = $a"); banned.remove(z) }
+            // un mot supprimé ne doit pas revenir avec le glossaire automatique
+            if (z != h.zh) banned.add(h.zh)
+            gedit.setText(lines.joinToString("\n"))
+            saveGlossary(false)
+        }
+        Toast.makeText(this, if (z == null) "Supprimé" else "Modifié", Toast.LENGTH_SHORT).show()
     }
 
     // ---------- ajout de termes ----------
@@ -2392,6 +2512,7 @@ class MainActivity : Activity() {
         val had = all.any { l -> sepK.matchEntire(l.trim())?.groupValues?.get(1)?.trim() == z }
         val rest = all.filter { l -> sepK.matchEntire(l.trim())?.groupValues?.get(1)?.trim() != z }.joinToString("\n").trim()
         gedit.setText(if (rest.isEmpty()) "$z = $a" else "$z = $a\n$rest")
+        banned.remove(z)
         saveGlossary(false)
         addZh.setText(""); addAr.setText("")
         Toast.makeText(this, (if (had) "Remplacé : " else "Ajouté : ") + z + " = " + a, Toast.LENGTH_SHORT).show()
@@ -2467,7 +2588,7 @@ class MainActivity : Activity() {
             ui(phaseInfo); runOnUiThread { renderPanel() }
             val m = translateTerms(k1, k2, k3, words, ex, false)
             var n = 0
-            for ((w, t) in m) if (!userGl.containsKey(w) && !glossary.containsKey(w)) { userGl[w] = t; n++ }
+            for ((w, t) in m) if (isTerm(w) && !banned.contains(w) && !userGl.containsKey(w) && !glossary.containsKey(w)) { userGl[w] = t; n++ }
             if (n > 0) saveGl()
             autoGlN = n
         } catch (e: Exception) {}
