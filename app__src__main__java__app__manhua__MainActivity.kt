@@ -1831,7 +1831,7 @@ class MainActivity : Activity() {
                         if (times <= 2) { refused++; return@forEachIndexed }
                         r = cleanAr(r)
                     }
-                    if (r.isNotBlank()) { memo[c.zh] = r; offlineKeys.remove(c.zh); srcMap[c.zh] = codeOf(prov.name); got++; learnPhrase(c.zh, r); fx[j]?.let { z -> if (okFix(c.zh, z)) zhFix[c.zh] = z } }
+                    if (r.isNotBlank()) { memo[c.zh] = noQuotes(r); offlineKeys.remove(c.zh); srcMap[c.zh] = codeOf(prov.name); got++; learnPhrase(c.zh, noQuotes(r)); fx[j]?.let { z -> if (okFix(c.zh, z)) zhFix[c.zh] = z } }
                 }
                 if (got == 0 && refused == 0) throw Exception("aucune ligne exploitable dans la réponse")
                 if (got < b.size) bsz[prov.name] = maxOf(5, (bsz[prov.name] ?: prov.batch) * 2 / 3)
@@ -2118,7 +2118,7 @@ class MainActivity : Activity() {
         p.append("Réponds uniquement par un objet JSON {\"t\":{\"1\":\"traduction arabe de la ligne 1\",\"2\":\"...\"},\"g\":{\"nom chinois\":\"nom arabe\"}} ; ")
         p.append("t contient exactement une entrée par numéro, avec les mêmes numéros (${b.size} lignes). ")
         p.append("g ne contient que les NOUVEAUX noms propres ou termes clés. ")
-        p.append("Dans les traductions, n’utilise jamais le guillemet droit \" : utilise « » à la place. Le JSON doit être complet et valide.")
+        p.append("Dans les traductions, n’utilise AUCUN guillemet, ni \" ni « », même autour des noms. Écris des phrases arabes entières, jamais mot à mot. Le JSON doit être complet et valide.")
         if (withAudio) p.append(" Ajoute aussi la clé z : {\"numéro\":\"chinois corrigé\"} avec UNIQUEMENT les lignes dont tu as corrigé le chinois (objet vide si aucune).")
         return p.toString()
     }
@@ -2412,7 +2412,11 @@ class MainActivity : Activity() {
     private val quoted = Regex("«[^«»]*»")
 
     private fun badAr(ar: String): Boolean =
-        zhChar.containsMatchIn(ar) || (quoted.findAll(ar).count() >= 2 && quoted.replace(ar, "").none { it.isLetter() })
+        zhChar.containsMatchIn(ar) || ar.count { it == '«' || it == '»' } >= 3 ||
+            (quoted.findAll(ar).count() >= 2 && quoted.replace(ar, "").none { it.isLetter() })
+
+    // aucun « » dans les sous-titres affichés
+    private fun noQuotes(t: String) = t.replace("«", "").replace("»", "")
 
     // dernier recours, pour qu’une ligne ne bloque jamais la traduction
     private fun cleanAr(ar: String): String =
@@ -2796,7 +2800,7 @@ class MainActivity : Activity() {
     private fun srt(sel: (Cue) -> String) =
         allCues().let { l -> l.withIndex().joinToString("\n") { (i, c) ->
             val end = if (!srtMode && i + 1 < l.size) minOf(c.end, maxOf(c.start + 0.05, l[i + 1].start)) else c.end
-            "${i + 1}\n${ts(c.start)} --> ${ts(end)}\n${sel(c)}\n"
+            "${i + 1}\n${ts(c.start)} --> ${ts(end)}\n${noQuotes(sel(c))}\n"
         } }
 
     private fun putTree(tree: Uri, name: String, text: String) {
@@ -2856,7 +2860,7 @@ class MainActivity : Activity() {
                 if (box.visibility != View.VISIBLE) return
                 val t = vv.currentPosition / 1000.0
                 val c = list.firstOrNull { t >= it.start && t < it.end }
-                ov.text = when { c == null -> ""; mode == 0 -> c.ar; mode == 2 -> zhOf(c); else -> zhOf(c) + "\n" + c.ar }
+                ov.text = when { c == null -> ""; mode == 0 -> noQuotes(c.ar); mode == 2 -> zhOf(c); else -> zhOf(c) + "\n" + noQuotes(c.ar) }
                 ov.visibility = if (c == null) View.INVISIBLE else View.VISIBLE
                 h.postDelayed(this, 250)
             }
